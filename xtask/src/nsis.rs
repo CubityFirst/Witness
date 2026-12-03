@@ -130,27 +130,22 @@ pub fn ensure_toolchain() -> Result<Toolchain> {
     let cache = cache_dir()?;
     std::fs::create_dir_all(&cache).with_context(|| format!("create {}", cache.display()))?;
 
-    // NSIS: the zip is re-verified on every run; the tree is (re)extracted
-    // whenever it was not produced from a zip with exactly this hash.
+    // NSIS: the zip is re-verified on every run, and the tree is extracted
+    // from it afresh every time. A tree left in the cache is never reused:
+    // nothing vouches for its makensis.exe, stubs and includes (the cache is
+    // shared between CI runs), and they end up in the signed installer.
     let zip_path = cache.join(format!("{NSIS_DIR}.zip"));
     fetch_verified(NSIS_URL, NSIS_SHA256, &zip_path)?;
     let tree = cache.join(NSIS_DIR);
-    let marker = tree.join(".witness-verified-sha256");
-    let extracted_ok = std::fs::read_to_string(&marker)
-        .map(|m| m.trim() == NSIS_SHA256)
-        .unwrap_or(false);
-    if !extracted_ok || find_makensis(&tree).is_none() {
-        if tree.exists() {
-            std::fs::remove_dir_all(&tree)
-                .with_context(|| format!("remove stale {}", tree.display()))?;
-        }
-        let mut archive = zip::ZipArchive::new(File::open(&zip_path)?)
-            .with_context(|| format!("open {}", zip_path.display()))?;
-        archive
-            .extract(&tree)
-            .with_context(|| format!("extract into {}", tree.display()))?;
-        std::fs::write(&marker, NSIS_SHA256)?;
+    if tree.exists() {
+        std::fs::remove_dir_all(&tree)
+            .with_context(|| format!("remove the old {}", tree.display()))?;
     }
+    let mut archive = zip::ZipArchive::new(File::open(&zip_path)?)
+        .with_context(|| format!("open {}", zip_path.display()))?;
+    archive
+        .extract(&tree)
+        .with_context(|| format!("extract into {}", tree.display()))?;
     let makensis =
         find_makensis(&tree).with_context(|| format!("no makensis.exe in {}", tree.display()))?;
 
