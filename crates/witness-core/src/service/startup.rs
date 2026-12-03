@@ -92,20 +92,33 @@ pub(crate) fn recover_orphans(db: &Db, settings: &Settings, pipeline: &Pipeline)
             let Ok(meta) = toml::from_str::<recorder::RecMeta>(&text) else {
                 continue;
             };
-            let Ok(Some(meeting)) = db.get_meeting(meta.meeting_id) else {
-                // Meeting row is gone; clean up strays.
-                let (mic, lop, meta_path) = recorder::wav_paths(&rec_dir, meta.meeting_id);
-                for p in [mic, lop, meta_path] {
-                    let _ = std::fs::remove_file(p);
+            let meeting = match db.get_meeting(meta.meeting_id) {
+                Ok(Some(meeting)) => meeting,
+                Ok(None) => {
+                    // Meeting row is gone; clean up strays.
+                    let (mic, lop, meta_path) = recorder::wav_paths(&rec_dir, meta.meeting_id);
+                    for p in [mic, lop, meta_path] {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    continue;
                 }
-                continue;
+                // A read error is not "gone": these WAVs may be the only
+                // copy of the recording, so keep them for the next start.
+                Err(error) => {
+                    log::warn!(
+                        "could not look up meeting {} for recovery: {error:#}",
+                        meta.meeting_id
+                    );
+                    continue;
+                }
             };
             if meeting.status == "recording" {
                 let (mic, lop, _) = recorder::wav_paths(&rec_dir, meta.meeting_id);
                 repair_wav_header(&mic);
                 repair_wav_header(&lop);
                 let duration_ms = hound::WavReader::open(&mic)
-                    .map(|r| r.duration() as i64 * 1000 / r.spec().sample_rate as i64)
+                    // hound accepts a 0 Hz header; never divide by it.
+                    .map(|r| r.duration() as i64 * 1000 / (r.spec().sample_rate as i64).max(1))
                     .unwrap_or(0);
                 let ended = chrono::Local::now().to_rfc3339();
                 let _ = db.finish_recording(meta.meeting_id, &ended, duration_ms);
@@ -167,11 +180,8 @@ pub(crate) fn purge_expired_bin(state: &AppState) {
             .map(|t| t.with_timezone(&chrono::Utc) < cutoff)
             .unwrap_or(false);
         if expired {
-            log::info!(
-                "recycle bin: purging meeting {} ({})",
-                meeting.id,
-                meeting.title
-            );
+            // No title: the log outlives the meeting being purged.
+            log::info!("recycle bin: purging meeting {}", meeting.id);
             if let Err(e) = super::library::purge_meeting_data(state, meeting.id) {
                 log::warn!("purge of meeting {} failed: {e}", meeting.id);
             }

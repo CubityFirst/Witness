@@ -559,9 +559,8 @@ fn process(
                                 speaker_id::best_match(&people, &embedding, threshold)
                             {
                                 log::info!(
-                                    "meeting {meeting_id}: auto-labeled {} as {} (cosine {:.2})",
+                                    "meeting {meeting_id}: auto-labeled {} as person {pid} (cosine {:.2})",
                                     speaker.label,
-                                    name,
                                     sim
                                 );
                                 speaker.display_name = name;

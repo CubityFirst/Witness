@@ -72,9 +72,16 @@ fn demote_headings(markdown: &str) -> String {
 /// Markdown viewer cannot fetch or link anything on its own:
 /// images become their alt text, links become `text (`target`)` with the
 /// target as an inert code span, bare URLs become code spans, HTML tags
-/// and reference-style link definitions are dropped.
+/// and reference-style link definitions are dropped. Every `[`, `]`, `<`
+/// and backtick that is left is backslash-escaped, so whatever those rules did not
+/// recognise (nested brackets, reference links, a tag closed on a later
+/// line) is literal text rather than a link, an image or HTML.
 pub fn safe_markdown(markdown: &str) -> String {
+    // A bare CR is a line ending in Markdown too; `lines()` only knows LF,
+    // and a line break inside a generated code span could end it.
     markdown
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
         .lines()
         .filter(|line| !is_link_definition(line))
         .map(safe_line)
@@ -110,17 +117,28 @@ fn safe_line(line: &str) -> String {
     };
     while i < chars.len() {
         let c = chars[i];
+        if c == '\\' {
+            // An escape the text already has stays one pair: escaping the
+            // character after it again would turn `\[` into a live `[`. A
+            // trailing backslash is doubled, so it cannot escape whatever
+            // the caller writes next.
+            out.push(c);
+            out.push(chars.get(i + 1).copied().unwrap_or('\\'));
+            i += 2;
+            continue;
+        }
         if c == '!' && chars.get(i + 1) == Some(&'[') {
             if let Some((alt, _, next)) = bracketed(i + 1) {
-                out.push_str(alt.trim());
+                // The alt text is itself untrusted Markdown.
+                out.push_str(&safe_line(alt.trim()));
                 i = next;
                 continue;
             }
         }
         if c == '[' {
             if let Some((text, target, next)) = bracketed(i) {
-                out.push_str(text.trim());
-                let target = target.trim().replace('`', "");
+                out.push_str(&safe_line(text.trim()));
+                let target = code_span_text(target.trim());
                 if !target.is_empty() {
                     out.push_str(&format!(" (`{target}`)"));
                 }
@@ -145,13 +163,54 @@ fn safe_line(line: &str) -> String {
             let end = (i..chars.len())
                 .find(|&j| chars[j].is_whitespace())
                 .unwrap_or(chars.len());
-            let url: String = chars[i..end].iter().filter(|c| **c != '`').collect();
+            let url = code_span_text(&chars[i..end].iter().collect::<String>());
             out.push_str(&format!("`{url}`"));
             i = end;
             continue;
         }
+        // Backticks too: the only code spans left are the ones written
+        // above, so no backtick of the text can pair with theirs and expose
+        // what they hold.
+        if matches!(c, '[' | ']' | '<' | '`') {
+            out.push('\\');
+        }
         out.push(c);
         i += 1;
+    }
+    out
+}
+
+/// A link target or URL for a generated code span. Backticks would end the
+/// span, and a `|` splits it across the cells of a GFM table row, so the
+/// span alone must not be what keeps its content inert: the characters that
+/// could start markup outside it are percent-encoded (as a URL would have
+/// them anyway).
+fn code_span_text(target: &str) -> String {
+    let mut out = String::with_capacity(target.len());
+    for c in target.chars() {
+        match c {
+            '`' => {}
+            '|' => out.push_str("%7C"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            '[' => out.push_str("%5B"),
+            ']' => out.push_str("%5D"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Text that is not Markdown at all (speaker names, transcript lines) as
+/// literal Markdown text: it cannot open a link, an image, HTML or a code
+/// span.
+fn literal_markdown(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '[' | ']' | '<' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
     }
     out
 }
@@ -199,7 +258,8 @@ pub fn render(db: &Db, meeting_id: i64, format: ExportFormat) -> Result<String> 
     let mut out = String::new();
     match format {
         ExportFormat::Markdown => {
-            out.push_str(&format!("# {}\n\n", meeting.title));
+            // The title can come from a Teams window or the AI service.
+            out.push_str(&format!("# {}\n\n", safe_markdown(&meeting.title)));
             out.push_str(&format!("*{}*", meeting.started_at));
             if let Some(d) = meeting.duration_ms {
                 out.push_str(&format!(" · {}", clock(d)));
@@ -215,8 +275,8 @@ pub fn render(db: &Db, meeting_id: i64, format: ExportFormat) -> Result<String> 
                 out.push_str(&format!(
                     "**[{}] {}:** {}\n\n",
                     clock(seg.start_ms),
-                    name_of(seg),
-                    seg.text
+                    literal_markdown(&name_of(seg)),
+                    literal_markdown(&seg.text)
                 ));
             }
         }
@@ -374,13 +434,76 @@ mod tests {
             "{safe}"
         );
         assert!(
-            safe.contains("- **Ann** — ship [later] (no link) `code`"),
+            safe.contains(r"- **Ann** — ship \[later\] (no link) \`code\`"),
             "{safe}"
         );
         // Every remaining URL sits inside a code span.
         for (i, _) in safe.match_indices("https://") {
             assert_eq!(&safe[i - 1..i], "`", "{safe}");
         }
+    }
+
+    #[test]
+    fn markup_the_rewrite_does_not_recognise_is_escaped() {
+        // Each of these used to pass through as live Markdown.
+        for (hostile, safe) in [
+            (
+                "![a[b]c](//evil.example/p.png)",
+                r"!\[a\[b\]c\](//evil.example/p.png)",
+            ),
+            (
+                "<img src=\"//evil.example/p.png\"\n>",
+                "\\<img src=\"//evil.example/p.png\"\n>",
+            ),
+            (
+                "> [r]: //evil.example/x\n![pic][r]",
+                "> \\[r\\]: //evil.example/x\n!\\[pic\\]\\[r\\]",
+            ),
+            // Link text and alt text are sanitised too.
+            ("![<img src=//evil.example/p>](x.png)", ""),
+            ("[a ![b](//evil.example/p)", r"a !\[b (`//evil.example/p`)"),
+            // A backtick of the text cannot pair with a generated code span
+            // (that would leave the span's content live).
+            (
+                "` [x](<img src=//evil.example/p>) `",
+                r"\` x (`%3Cimg src=//evil.example/p%3E`) \`",
+            ),
+            // A GFM table row splits at `|` before code spans are parsed.
+            (
+                "| [x](a|<img src=//evil.example/p>) | https://e.example/|<b> |",
+                "| x (`a%7C%3Cimg src=//evil.example/p%3E`) | `https://e.example/%7C%3Cb%3E` |",
+            ),
+            (
+                r"![a\](t)https://evil.example",
+                r"a\\`https://evil.example`",
+            ),
+            // A bare CR is a line break: it cannot sit inside a code span.
+            (
+                "[x](a\r\r<img src=//evil.example/p.png>\r\r)",
+                "\\[x\\](a\n\n\n\n)",
+            ),
+            // Already escaped: still escaped, not doubled into a live `[`.
+            (r"\[x](//evil.example)", r"\[x\](//evil.example)"),
+            (r"\\[x][r]", r"\\\[x\]\[r\]"),
+        ] {
+            assert_eq!(safe_markdown(hostile), safe);
+        }
+    }
+
+    #[test]
+    fn the_markdown_title_is_sanitised() {
+        let (db, id, dir) = db_with_meeting("title");
+        db.rename_meeting(id, "![x](https://evil.example/p.png) <b>Q3</b>")
+            .unwrap();
+        let md = render(&db, id, ExportFormat::Markdown).unwrap();
+        assert!(md.starts_with("# x Q3\n\n"), "{md}");
+        // Speaker names and transcript lines are literal text.
+        assert_eq!(
+            literal_markdown(r"![x](//evil.example) <b> `c` \"),
+            r"!\[x\](//evil.example) \<b> \`c\` \\"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
