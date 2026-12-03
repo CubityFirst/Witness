@@ -99,6 +99,21 @@ fn teams_windows() -> Vec<(isize, String)> {
     Vec::new()
 }
 
+/// A window title without the app suffix and without control or invisible
+/// formatting characters (bidi overrides, zero widths): whoever organised
+/// the meeting chose it, and it ends up in lists, toasts and file names.
+fn clean_window_title(raw: &str) -> String {
+    let visible: String = raw
+        .chars()
+        .filter(|c| !(c.is_control() || crate::service::ai::is_format_char(*c)))
+        .collect();
+    visible
+        .trim_end_matches("| Microsoft Teams")
+        .trim_end_matches('|')
+        .trim()
+        .to_string()
+}
+
 /// Handles of the Teams windows that exist right now. The watcher calls this
 /// while the mic is idle so `find_teams_meeting_title` can tell call windows
 /// (spawned with the call) from the long-lived main window.
@@ -125,12 +140,7 @@ pub fn find_teams_meeting_title(pre_call: &[isize]) -> Option<String> {
     // Strip the app suffix, drop generic tab names, prefer meeting-ish ones.
     let mut candidates: Vec<String> = pool
         .into_iter()
-        .map(|t| {
-            t.trim_end_matches("| Microsoft Teams")
-                .trim_end_matches('|')
-                .trim()
-                .to_string()
-        })
+        .map(|t| clean_window_title(t))
         .filter(|t| !GENERIC_TITLES.contains(&t.to_lowercase().as_str()))
         .filter(|t| t.len() >= 3 && t.len() <= 120)
         .collect();

@@ -262,6 +262,10 @@ mod imp {
     /// one process.
     const EXITING: isize = 1;
 
+    /// Largest `WM_COPYDATA` payload that is decoded and logged (a working
+    /// directory plus the command line; far above any real launch).
+    const MAX_PAYLOAD: usize = 64 * 1024;
+
     // `Win32_System_Diagnostics_Debug` is not among the crate's `windows`
     // features (no unit edits Cargo.toml), so declare this one import here.
     #[link(name = "kernel32")]
@@ -494,7 +498,9 @@ mod imp {
             unsafe {
                 if !data.is_null() && (*data).dwData == COPYDATA_SINGLE_INSTANCE {
                     let len = (*data).cbData as usize;
-                    let bytes = if len == 0 || (*data).lpData.is_null() {
+                    // The payload is only logged; an oversized one (never a
+                    // real launch) still shows the window, without the copy.
+                    let bytes = if len == 0 || len > MAX_PAYLOAD || (*data).lpData.is_null() {
                         &[][..]
                     } else {
                         std::slice::from_raw_parts((*data).lpData as *const u8, len)

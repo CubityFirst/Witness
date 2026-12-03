@@ -399,7 +399,7 @@ pub(crate) fn clean_title(raw: &str) -> Option<String> {
 
 /// Invisible formatting characters: zero widths and directional marks,
 /// bidi embeddings / overrides / isolates, word joiners, the BOM.
-fn is_format_char(c: char) -> bool {
+pub(crate) fn is_format_char(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}'

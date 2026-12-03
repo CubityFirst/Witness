@@ -322,7 +322,7 @@ impl AppCore {
                             expected_source: TitleSource::AUTO,
                         };
                         if let Ok(true) = state.db.replace_title_if(id, &change) {
-                            log::info!("meeting {id}: auto-named from Teams window: {title}");
+                            log::info!("meeting {id}: auto-named from the Teams window");
                             sink.emit(CoreEvent::MeetingsChanged);
                         }
                         return;
