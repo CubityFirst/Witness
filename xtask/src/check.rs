@@ -790,14 +790,24 @@ mod tests {
         );
         let release = repo_file(".github/workflows/release.yml");
         assert!(release.contains("-- check --tag"));
-        assert!(release.contains("-- dist --sign --notes"));
+        // The build job never holds the signing key: the installer is
+        // signed by the prebuilt xtask in a job of its own.
+        assert!(release.contains("xtask -- dist") && !release.contains("dist --sign"));
+        assert!(release.contains("xtask.exe sign "));
+        assert_eq!(
+            release
+                .matches("secrets.TAURI_SIGNING_PRIVATE_KEY }}")
+                .count(),
+            1,
+            "only the sign step may hold the signing key"
+        );
         assert!(!release.contains("--draft"), "a draft is never served");
-        // Tests run beside the signed build, and nothing publishes unless
-        // both passed.
+        // Tests run beside the build, and nothing publishes unless the
+        // tests passed and the installer was signed.
         assert!(release.contains("cargo test --workspace --locked"));
         assert!(
-            release.contains("needs: [test, build]"),
-            "publish must wait for the tests and the build"
+            release.contains("needs: [test, sign]"),
+            "publish must wait for the tests and the signature"
         );
     }
 

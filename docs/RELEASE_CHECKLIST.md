@@ -103,12 +103,14 @@ honours `/P /UPDATE /R /ARGS /S /NS`, the per-user install location
       its SHA-256 (`xtask dist` prints it).
 - [ ] Install and launch the exact final artifact before tagging.
 - [ ] Push the tag `vX.Y.Z`. The release workflow runs `xtask check --tag`,
-      the tests, and `xtask dist --sign`, which signs with the trusted comment
+      the tests, and `xtask dist`; a separate job (the only one holding the
+      key) then runs `xtask sign`, which signs with the trusted comment
       `timestamp:…\tfile:…\tversion:X.Y.Z` (native clients require the
       `version:` field), self-verifies the signature against the pinned key,
       and writes `latest.json` with both `windows-x86_64` and
-      `windows-x86_64-nsis` entries. The tests and the signed build run as
-      parallel jobs; the release is published only when both pass.
+      `windows-x86_64-nsis` entries. The tests and the build run as
+      parallel jobs; the release is published only when the tests passed
+      and the installer was signed.
 - [ ] Prerelease first for risky releases (always for the first native
       release): tag pushes publish a GitHub **prerelease** while the
       repository variable `RELEASE_PRERELEASE` is not `false`; manual runs use

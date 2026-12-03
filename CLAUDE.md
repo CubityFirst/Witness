@@ -557,7 +557,9 @@ To release: `cargo run -p xtask -- version X.Y.Z` (root `Cargo.toml`
 `[workspace.package]` + the workspace entries in `Cargo.lock`; numeric only,
 never `-rc` — `VIProductVersion`), commit, push tag `vX.Y.Z` →
 `.github/workflows/release.yml` runs `xtask check --tag`, the tests and
-`xtask dist --sign` (installer `.sig` + `latest.json` with both
+`xtask dist`, then signs in a job of its own — the only one holding the key,
+which builds just the xtask and runs `xtask sign` on the built installer, so
+no dependency build script ever sees the key (installer `.sig` + `latest.json` with both
 `windows-x86_64` and `-nsis` entries) and publishes. Signatures carry
 `version:X.Y.Z` in the trusted comment; the native updater *requires* it to
 match the feed (0.2.x enforces it only when present), so every installer —
