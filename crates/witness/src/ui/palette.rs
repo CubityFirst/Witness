@@ -237,6 +237,7 @@ enum Command {
     OpenRecording(i64),
     GoMeetings,
     GoPeople,
+    GoReview,
     GoStats,
     GoSettings,
     /// Settings, opened at a category (only offered for a query).
@@ -494,6 +495,12 @@ fn actions(state: &ActionState) -> Vec<ActionSpec> {
         "Go to People",
         "speakers voices stats",
         Glyph::Icon(ph::USERS),
+    ));
+    out.push(spec(
+        Command::GoReview,
+        "Review speakers",
+        "who is this unnamed unknown speaker name confirm voice guess identify",
+        Glyph::Icon(ph::USER_SWITCH),
     ));
     out.push(spec(
         Command::GoStats,
@@ -1453,6 +1460,7 @@ fn run(command: Command, cx: &mut UiCtx) {
         Command::OpenRecording(id) | Command::OpenMeeting(id) => open_transcript(cx, id),
         Command::GoMeetings => cx.go_meetings_clear_search(),
         Command::GoPeople => cx.nav.go(View::People),
+        Command::GoReview => cx.nav.go(View::Review),
         Command::GoStats => cx.nav.go(View::Stats),
         Command::OpenPerson(id) => {
             cx.memory.expand_person = Some(id);

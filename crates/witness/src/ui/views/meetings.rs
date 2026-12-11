@@ -39,9 +39,10 @@ use eframe::egui::{
     Key, Layout, Margin, PointerButton, Rect, Response, Sense, Stroke, StrokeKind, UiBuilder,
     WidgetInfo, WidgetType,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use witness_core::db::Meeting;
+use witness_core::db::{Meeting, ReviewCount};
 use witness_core::service::DeletedMeeting;
 use witness_core::{CoreResult, RecCmd, Trigger};
 
@@ -149,6 +150,17 @@ fn fmt_short_date(rfc3339: &str, today: NaiveDate) -> String {
         Some(at) if at.year() == today.year() => at.format("%a %-d %b, %H:%M").to_string(),
         Some(at) => at.format("%a %-d %b %Y, %H:%M").to_string(),
         None => rfc3339.to_owned(),
+    }
+}
+
+/// A row's speakers-to-review note ("2 unnamed, 1 guessed"); None when
+/// every speaker has a confirmed name.
+fn review_text(count: ReviewCount) -> Option<String> {
+    match (count.unnamed, count.guessed) {
+        (0, 0) => None,
+        (unnamed, 0) => Some(format!("{unnamed} unnamed")),
+        (0, guessed) => Some(format!("{guessed} guessed")),
+        (unnamed, guessed) => Some(format!("{unnamed} unnamed, {guessed} guessed")),
     }
 }
 
@@ -717,6 +729,8 @@ struct ListLoad {
     task: Task<CoreResult<Vec<Meeting>>>,
     append: bool,
     limit: usize,
+    /// Only the meetings with speakers to review (all of them, unpaged).
+    filtered: bool,
     /// When it was requested (a first load's skeleton waits a moment).
     started: Instant,
 }
@@ -783,6 +797,10 @@ enum RowAction {
     StartRecording,
     /// The empty library's way to the auto-record setting.
     OpenSettings,
+    /// The "Speakers to review" switch above the list.
+    ToggleReviewFilter,
+    /// Its "Review" button.
+    OpenReview,
 }
 
 pub struct MeetingsView {
@@ -822,6 +840,12 @@ pub struct MeetingsView {
     env: EmptyEnv,
     /// `WITNESS_DEBUG_SELECT` has been applied (once, after the first load).
     debug_selected: bool,
+    /// Meeting id → speakers still to review (rows show it; the filter
+    /// switch counts it). Reloaded with the list.
+    review: HashMap<i64, ReviewCount>,
+    review_load: Option<Task<CoreResult<HashMap<i64, ReviewCount>>>>,
+    /// `ViewMemory::meetings_review_filter`, as of this pass.
+    filtering: bool,
 }
 
 impl Default for MeetingsView {
@@ -853,10 +877,19 @@ impl MeetingsView {
             pane_seen: None,
             env: EmptyEnv::default(),
             debug_selected: false,
+            review: HashMap::new(),
+            review_load: None,
+            filtering: false,
         }
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, cx: &mut UiCtx) {
+        // Debug builds only: `WITNESS_DEBUG_REVIEW_FILTER=1` opens the list
+        // filtered to meetings with speakers to review.
+        if self.seen_tick.is_none() && debug_flag("WITNESS_DEBUG_REVIEW_FILTER") {
+            cx.memory.meetings_review_filter = true;
+        }
+        self.filtering = cx.memory.meetings_review_filter;
         if self.seen_tick != Some(cx.shell.refresh_tick) {
             self.seen_tick = Some(cx.shell.refresh_tick);
             self.reload(cx);
@@ -918,15 +951,22 @@ impl MeetingsView {
     /// whether there is another page (chunked past the backend's cap, so a
     /// reload of 500+ rows keeps them all, and keeps Load more).
     fn load(&mut self, cx: &UiCtx, offset: usize, append: bool, limit: usize) {
-        let task = cx.tasks.spawn("list-meetings", move |c| {
-            fetch_chunked(offset, limit + 1, |offset, limit| {
-                c.list_meetings(offset as i64, limit as i64)
+        let filtered = self.filtering;
+        let task = if filtered {
+            cx.tasks
+                .spawn("meetings-to-review", |c| c.meetings_needing_review())
+        } else {
+            cx.tasks.spawn("list-meetings", move |c| {
+                fetch_chunked(offset, limit + 1, |offset, limit| {
+                    c.list_meetings(offset as i64, limit as i64)
+                })
             })
-        });
+        };
         self.list_load = Some(ListLoad {
             task,
             append,
             limit,
+            filtered,
             started: Instant::now(),
         });
     }
@@ -936,6 +976,7 @@ impl MeetingsView {
     fn reload(&mut self, cx: &UiCtx) {
         let limit = PAGE.max(cx.memory.meetings_loaded);
         self.load(cx, 0, false, limit);
+        self.review_load = Some(cx.tasks.spawn("review-counts", |c| c.review_counts()));
     }
 
     fn load_bin(&mut self, cx: &UiCtx) {
@@ -952,11 +993,20 @@ impl MeetingsView {
             .as_mut()
             .and_then(|load| load.task.poll_flat());
         if let Some(result) = finished {
-            let ListLoad { append, limit, .. } = self.list_load.take().expect("load in flight");
+            let ListLoad {
+                append,
+                limit,
+                filtered,
+                ..
+            } = self.list_load.take().expect("load in flight");
             match result {
                 Ok(mut rows) => {
-                    self.has_more = rows.len() > limit;
-                    rows.truncate(limit);
+                    if filtered {
+                        self.has_more = false;
+                    } else {
+                        self.has_more = rows.len() > limit;
+                        rows.truncate(limit);
+                    }
                     cx.fonts
                         .note_texts(ui.ctx(), rows.iter().map(|m| m.title.as_str()));
                     if append {
@@ -980,8 +1030,18 @@ impl MeetingsView {
                     self.load_error = Some(error);
                 }
             }
-            if !self.meetings.is_empty() {
+            if !self.meetings.is_empty() && !filtered {
                 cx.memory.meetings_loaded = self.meetings.len();
+            }
+        }
+
+        let finished = self.review_load.as_mut().and_then(|task| task.poll_flat());
+        if let Some(result) = finished {
+            self.review_load = None;
+            match result {
+                Ok(review) => self.review = review,
+                // Only the badges and the filter switch miss out.
+                Err(error) => log::warn!("could not count the speakers to review: {error}"),
             }
         }
 
@@ -1289,6 +1349,17 @@ impl MeetingsView {
             // meeting arrives through the usual refresh.
             RowAction::StartRecording => cx.submit_rec(RecCmd::Start(Trigger::Manual)),
             RowAction::OpenSettings => cx.open_settings(SettingsPage::Recording),
+            RowAction::ToggleReviewFilter => {
+                cx.memory.meetings_review_filter = !cx.memory.meetings_review_filter;
+                self.filtering = cx.memory.meetings_review_filter;
+                // Another list: start from its skeleton, not the old rows.
+                self.meetings.clear();
+                self.days = None;
+                self.has_more = false;
+                self.editing = None;
+                self.reload(cx);
+            }
+            RowAction::OpenReview => cx.nav.go(View::Review),
         }
     }
 
@@ -1313,6 +1384,21 @@ impl MeetingsView {
             }
             return;
         }
+        self.review_bar(ui, actions);
+        if self.meetings.is_empty() && self.filtering && self.load_error.is_none() {
+            let clicked = empty_hero(
+                ui,
+                ph::CHECK_CIRCLE,
+                "No speakers to review",
+                "Every speaker in your meetings has a confirmed name.",
+                &["Show all meetings"],
+                true,
+            );
+            if clicked.is_some() {
+                actions.push(RowAction::ToggleReviewFilter);
+            }
+            return;
+        }
         if self.meetings.is_empty() {
             if let Some(error) = &self.load_error {
                 let message = format!("Could not load meetings: {error}");
@@ -1332,6 +1418,9 @@ impl MeetingsView {
         }
 
         self.draw_list(ui, actions);
+        if self.filtering {
+            return;
+        }
         if self.has_more {
             widgets::gap(ui, theme::S2);
             let loading = self.loading();
@@ -1341,6 +1430,60 @@ impl MeetingsView {
             }
         }
         self.draw_bin(ui, actions);
+    }
+
+    /// "Speakers to review": a switch that narrows the list to meetings
+    /// with unnamed or unconfirmed speakers, and a way to the review page.
+    /// Shown while there are any (and while the filter is on, to turn it
+    /// off).
+    fn review_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<RowAction>) {
+        let meetings = self.review.len();
+        if meetings == 0 && !self.filtering {
+            return;
+        }
+        ui.add_space(theme::S1);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if meetings > 0 {
+                    let review = widgets::btn_ghost(ui, "Review")
+                        .on_hover_text("Name speakers and check voice guesses, one by one");
+                    review.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, true, "Review speakers")
+                    });
+                    if review.clicked() {
+                        actions.push(RowAction::OpenReview);
+                    }
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let mut on = self.filtering;
+                    let label = "Only meetings with speakers to review";
+                    if widgets::switch(ui, true, &mut on, label).clicked() {
+                        actions.push(RowAction::ToggleReviewFilter);
+                    }
+                    let count = if meetings == 1 {
+                        "1 meeting".to_owned()
+                    } else {
+                        format!("{meetings} meetings")
+                    };
+                    let mut job = LayoutJob::default();
+                    job.append(
+                        "Speakers to review",
+                        0.0,
+                        egui::TextFormat::simple(theme::regular(13.0), pal().text),
+                    );
+                    job.append(
+                        &format!(" · {count}"),
+                        0.0,
+                        egui::TextFormat::simple(theme::regular(12.5), pal().text_muted),
+                    );
+                    job.wrap = TextWrapping::truncate_at_width(ui.available_width().max(10.0));
+                    let text = ui.add(egui::Label::new(job).sense(Sense::click()));
+                    if text.clicked() {
+                        actions.push(RowAction::ToggleReviewFilter);
+                    }
+                });
+            });
+        });
     }
 
     /// The grouped list for the current rows (day keys parsed once per load).
@@ -1425,6 +1568,7 @@ impl MeetingsView {
                         selected: self.cursor == Some(sel),
                         open: self.pane_open == Some(meeting.id),
                         focus_kept: kept,
+                        review: self.review.get(&meeting.id).copied().unwrap_or_default(),
                     };
                     let focused = meeting_row(ui, rect, metrics, meeting, editing, mark, actions);
                     if focused {
@@ -1451,7 +1595,7 @@ impl MeetingsView {
     /// The recycle bin: shown while it has meetings, and while open (so
     /// emptying it shows its empty state rather than whisking it away).
     fn draw_bin(&mut self, ui: &mut egui::Ui, actions: &mut Vec<RowAction>) {
-        if self.binned.is_empty() && !self.bin_open {
+        if (self.binned.is_empty() && !self.bin_open) || self.filtering {
             return;
         }
         widgets::gap(ui, theme::S5);
@@ -1773,6 +1917,8 @@ struct RowMark {
     open: bool,
     /// One of its widgets held the keyboard focus last pass.
     focus_kept: bool,
+    /// Its speakers still to review (shown after the meta line).
+    review: ReviewCount,
 }
 
 impl RowMark {
@@ -1839,7 +1985,16 @@ fn meeting_row(
     } = RowRects::new(rect, metrics, shows_status(&m.status), revealed);
 
     // 1. The title block (the row button), or the rename editor.
-    let mut focused = open_row(&row, &open, rect, main_rect, metrics, m, actions);
+    let mut focused = open_row(
+        &row,
+        &open,
+        rect,
+        main_rect,
+        metrics,
+        m,
+        mark.review,
+        actions,
+    );
     if let Some(editing) = editing {
         focused |= rename_editor(
             &mut row,
@@ -1933,6 +2088,7 @@ fn meeting_row(
 /// and renames); Enter/Space opens at once. While renaming, the editor
 /// covers the title and only the meta line is painted here. True while
 /// the row button has the keyboard focus.
+#[allow(clippy::too_many_arguments)]
 fn open_row(
     row: &egui::Ui,
     response: &Response,
@@ -1940,6 +2096,7 @@ fn open_row(
     main_rect: Rect,
     metrics: RowMetrics,
     m: &Meeting,
+    review: ReviewCount,
     actions: &mut Vec<RowAction>,
 ) -> bool {
     let editing = metrics.line > metrics.title;
@@ -1958,13 +2115,25 @@ fn open_row(
         title_rect = Rect::from_min_size(egui::pos2(main_rect.left(), title_top), title.size());
         row.painter().galley(title_rect.min, title, pal().text);
     }
-    let meta = truncated(
-        row,
-        &meta_line(m),
-        theme::regular(12.0),
-        pal().text_muted,
-        main_rect.width(),
-    );
+    let review_note = review_text(review);
+    let meta = {
+        let font = theme::regular(12.0);
+        let mut job = LayoutJob::simple_singleline(meta_line(m), font.clone(), pal().text_muted);
+        if let Some(note) = &review_note {
+            job.append(
+                " · ",
+                0.0,
+                egui::TextFormat::simple(font.clone(), pal().text_muted),
+            );
+            job.append(
+                note,
+                0.0,
+                egui::TextFormat::simple(font, theme::ink(pal().accent)),
+            );
+        }
+        job.wrap = TextWrapping::truncate_at_width(main_rect.width().max(1.0));
+        row.painter().layout_job(job)
+    };
     let meta_top = main_rect.top() + metrics.line + TITLE_META_GAP;
     row.painter().galley(
         egui::pos2(main_rect.left(), meta_top),
@@ -1972,7 +2141,10 @@ fn open_row(
         pal().text_muted,
     );
 
-    let name = format!("Open {}, {}", m.title, status_label(&m.status));
+    let mut name = format!("Open {}, {}", m.title, status_label(&m.status));
+    if let Some(note) = &review_note {
+        name.push_str(&format!(", speakers to review: {note}"));
+    }
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &name));
     follow_focus(response);
     let focused = response.has_focus();
@@ -2357,6 +2529,18 @@ mod tests {
     }
 
     #[test]
+    fn review_notes_name_what_is_waiting() {
+        let count = |unnamed, guessed| ReviewCount { unnamed, guessed };
+        assert_eq!(review_text(count(0, 0)), None);
+        assert_eq!(review_text(count(2, 0)).as_deref(), Some("2 unnamed"));
+        assert_eq!(review_text(count(0, 1)).as_deref(), Some("1 guessed"));
+        assert_eq!(
+            review_text(count(1, 3)).as_deref(),
+            Some("1 unnamed, 3 guessed")
+        );
+    }
+
+    #[test]
     fn meta_lines() {
         let auto = meeting(1, "transcribed", "auto", Some(65 * 60 * 1000));
         let line = meta_line(&auto);
@@ -2545,6 +2729,10 @@ mod tests {
                     selected: true,
                     open: true,
                     focus_kept: true,
+                    review: ReviewCount {
+                        unnamed: 2,
+                        guessed: 1,
+                    },
                 },
                 &mut actions,
             );

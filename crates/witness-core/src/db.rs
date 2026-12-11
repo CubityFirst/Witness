@@ -90,6 +90,8 @@ pub struct Speaker {
     pub person_id: Option<i64>,
     /// True when display_name came from voice matching, not the user.
     pub auto_labeled: bool,
+    /// The user doesn't know who this (unnamed) speaker is: not asked again.
+    pub review_dismissed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -260,6 +262,87 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// Remote speakers with less speech than this in a meeting are never asked
+/// about: a second or two is usually a diarization stray, and too little
+/// to recognise anyway.
+pub const REVIEW_MIN_TALK_MS: i64 = 2_000;
+
+/// Clips offered per speaker under review (their longest lines).
+pub const REVIEW_CLIPS: i64 = 3;
+
+/// Speakers the review queue lists, over `speakers sp JOIN meetings m`: a
+/// remote speaker in a live meeting that was either never named (still
+/// "Speaker N", no person) or named only by voice matching (≈). Includes
+/// the unnamed ones the user set aside ("Don't know"), which the queue
+/// shows apart. The talk minimum is applied by the callers.
+const ASKABLE: &str = "m.deleted_at IS NULL AND sp.label != 'me'
+     AND (sp.auto_labeled = 1
+          OR (sp.person_id IS NULL
+              AND sp.display_name = CASE WHEN substr(sp.label, 1, 1) = 'S'
+                                         THEN 'Speaker ' || substr(sp.label, 2)
+                                         ELSE sp.label END))";
+
+/// The "still needs the user" rule: [`ASKABLE`] minus the unnamed speakers
+/// set aside. (A guess made later about a set-aside voice is new, so it
+/// asks again.)
+const NEEDS_REVIEW: &str = "m.deleted_at IS NULL AND sp.label != 'me'
+     AND (sp.auto_labeled = 1
+          OR (sp.person_id IS NULL AND sp.review_dismissed = 0
+              AND sp.display_name = CASE WHEN substr(sp.label, 1, 1) = 'S'
+                                         THEN 'Speaker ' || substr(sp.label, 2)
+                                         ELSE sp.label END))";
+
+/// Per-speaker talk time, for the review queries.
+const TALK_CTE: &str = "talk AS (
+     SELECT speaker_id, SUM(end_ms - start_ms) AS ms FROM segments
+     WHERE speaker_id IS NOT NULL GROUP BY speaker_id)";
+
+/// A remote speaker waiting for the user ([`NEEDS_REVIEW`]).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewSpeaker {
+    pub speaker_id: i64,
+    pub meeting_id: i64,
+    pub meeting_title: String,
+    pub started_at: String,
+    pub label: String,
+    pub display_name: String,
+    /// The person a ≈ guess points at (None for an unnamed speaker).
+    pub person_id: Option<i64>,
+    /// A voice-matching guess (≈) rather than an unnamed speaker.
+    pub auto_labeled: bool,
+    pub talk_ms: i64,
+    /// The meeting has an archived recording (clips can play).
+    pub has_audio: bool,
+    /// An unnamed speaker the user set aside ("Don't know").
+    pub dismissed: bool,
+    /// Their longest lines (at most [`REVIEW_CLIPS`]), in time order.
+    pub clips: Vec<SpeakerClip>,
+}
+
+/// One line of a speaker under review, to listen to.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpeakerClip {
+    pub segment_id: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub text: String,
+}
+
+/// How many of a meeting's speakers still need the user.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct ReviewCount {
+    /// Never named ("Speaker N").
+    pub unnamed: i64,
+    /// Named by voice matching only (≈).
+    pub guessed: i64,
+}
+
+impl ReviewCount {
+    pub fn total(self) -> i64 {
+        self.unnamed + self.guessed
+    }
+}
+
 /// A segment ready for insertion (no id yet); speaker is referenced by label.
 #[derive(Debug, Clone)]
 pub struct NewSegment {
@@ -282,7 +365,7 @@ pub struct Db {
     conn: Mutex<Connection>,
 }
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
@@ -490,6 +573,29 @@ impl Db {
                 UPDATE meetings SET title_source = 'auto'
                   WHERE title GLOB 'Meeting [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]';
                 PRAGMA user_version = 6;
+                COMMIT;
+                "#,
+            )?;
+        }
+        if version < 7 {
+            // Additive only (older 0.3.x builds name every column they read
+            // and the cascades keep the new table consistent under their
+            // writes): the review queue's answers that must outlive a
+            // session. `review_dismissed`: the user doesn't know who an
+            // unnamed speaker is. `speaker_rejections`: "not this person"
+            // for a voice guess, so re-matching never guesses them again
+            // for that speaker. Both go with the speaker row, so a
+            // retranscription asks afresh.
+            conn.execute_batch(
+                r#"
+                BEGIN;
+                ALTER TABLE speakers ADD COLUMN review_dismissed INTEGER NOT NULL DEFAULT 0;
+                CREATE TABLE speaker_rejections (
+                  speaker_id INTEGER NOT NULL REFERENCES speakers(id) ON DELETE CASCADE,
+                  person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+                  PRIMARY KEY (speaker_id, person_id)
+                ) WITHOUT ROWID;
+                PRAGMA user_version = 7;
                 COMMIT;
                 "#,
             )?;
@@ -965,7 +1071,7 @@ impl Db {
     pub fn get_speakers(&self, meeting_id: i64) -> Result<Vec<Speaker>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, display_name, person_id, auto_labeled
+            "SELECT id, meeting_id, label, display_name, person_id, auto_labeled, review_dismissed
              FROM speakers WHERE meeting_id = ?1 ORDER BY label",
         )?;
         let rows = stmt
@@ -977,6 +1083,7 @@ impl Db {
                     display_name: row.get(3)?,
                     person_id: row.get(4)?,
                     auto_labeled: row.get::<_, i64>(5)? != 0,
+                    review_dismissed: row.get::<_, i64>(6)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -988,7 +1095,7 @@ impl Db {
     pub fn speakers_with_embeddings(&self) -> Result<Vec<Speaker>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, meeting_id, label, display_name, person_id, auto_labeled
+            "SELECT id, meeting_id, label, display_name, person_id, auto_labeled, review_dismissed
              FROM speakers WHERE embedding IS NOT NULL AND label != 'me'",
         )?;
         let rows = stmt
@@ -1000,6 +1107,7 @@ impl Db {
                     display_name: row.get(3)?,
                     person_id: row.get(4)?,
                     auto_labeled: row.get::<_, i64>(5)? != 0,
+                    review_dismissed: row.get::<_, i64>(6)? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1057,6 +1165,17 @@ impl Db {
             && auto_labeled == person_id.is_some()
         {
             return Ok(false);
+        }
+        // The user said this voice is not them.
+        if let Some(person_id) = person_id {
+            let rejected = conn
+                .prepare_cached(
+                    "SELECT 1 FROM speaker_rejections WHERE speaker_id = ?1 AND person_id = ?2",
+                )?
+                .exists(params![speaker_id, person_id])?;
+            if rejected {
+                return Ok(false);
+            }
         }
         let changed = conn.execute(
             "UPDATE speakers SET display_name = ?2, person_id = ?3, auto_labeled = ?4 WHERE id = ?1",
@@ -1155,7 +1274,9 @@ impl Db {
         };
 
         tx.execute(
-            "UPDATE speakers SET display_name = ?2, person_id = ?3, auto_labeled = 0 WHERE id = ?1",
+            "UPDATE speakers SET display_name = ?2, person_id = ?3, auto_labeled = 0,
+                                 review_dismissed = 0
+             WHERE id = ?1",
             params![speaker_id, display_name, person_id],
         )?;
 
@@ -1167,6 +1288,222 @@ impl Db {
         }
         tx.commit()?;
         Ok(person_id)
+    }
+
+    /// The user confirmed these voice-matching guesses (≈): each keeps its
+    /// name and person and becomes an explicit link, so its print joins the
+    /// person's. Rows that are no longer guesses (renamed or re-matched
+    /// since the user saw them) are left alone. Returns how many changed.
+    pub fn confirm_auto_labels(&self, speaker_ids: &[i64]) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut affected = HashSet::new();
+        let mut changed = 0usize;
+        for &speaker_id in speaker_ids {
+            let person_id: Option<i64> = tx
+                .query_row(
+                    "SELECT person_id FROM speakers
+                     WHERE id = ?1 AND auto_labeled = 1 AND person_id IS NOT NULL",
+                    params![speaker_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(person_id) = person_id else {
+                continue;
+            };
+            changed += tx.execute(
+                "UPDATE speakers SET auto_labeled = 0 WHERE id = ?1",
+                params![speaker_id],
+            )?;
+            affected.insert(person_id);
+        }
+        for person_id in affected {
+            recompute_person(&tx, person_id)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Set aside (or bring back) unnamed speakers the user can't name.
+    /// Returns how many changed.
+    pub fn set_review_dismissed(&self, speaker_ids: &[i64], dismissed: bool) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut changed = 0;
+        for &speaker_id in speaker_ids {
+            changed += tx.execute(
+                "UPDATE speakers SET review_dismissed = ?2
+                 WHERE id = ?1 AND review_dismissed != ?2",
+                params![speaker_id, dismissed as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// The user said a voice guess (≈) is wrong and doesn't know who it is:
+    /// remember "not this person" for the speaker, give it back its
+    /// "Speaker N" name and set it aside. Returns the person rejected, or
+    /// None when the row is no longer a guess (renamed or re-matched since).
+    pub fn reject_auto_label(&self, speaker_id: i64) -> Result<Option<i64>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let guess: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT label, person_id FROM speakers
+                 WHERE id = ?1 AND auto_labeled = 1 AND person_id IS NOT NULL",
+                params![speaker_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((label, person_id)) = guess else {
+            return Ok(None);
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO speaker_rejections (speaker_id, person_id) VALUES (?1, ?2)",
+            params![speaker_id, person_id],
+        )?;
+        tx.execute(
+            "UPDATE speakers SET display_name = ?2, person_id = NULL, auto_labeled = 0,
+                                 review_dismissed = 1
+             WHERE id = ?1",
+            params![speaker_id, default_speaker_name(&label)],
+        )?;
+        tx.commit()?;
+        Ok(Some(person_id))
+    }
+
+    /// Speaker id → the people the user said it is not.
+    pub fn speaker_rejections(&self) -> Result<HashMap<i64, HashSet<i64>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT speaker_id, person_id FROM speaker_rejections")?;
+        let mut map: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for row in stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))? {
+            let (speaker_id, person_id) = row?;
+            map.entry(speaker_id).or_default().insert(person_id);
+        }
+        Ok(map)
+    }
+
+    /// Every speaker still waiting for the user (see [`ReviewSpeaker`]):
+    /// unnamed speakers first, then the ≈ guesses, then the unnamed ones
+    /// set aside; newest meeting first within each, then by label.
+    pub fn speakers_to_review(&self) -> Result<Vec<ReviewSpeaker>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "WITH {TALK_CTE}
+             SELECT sp.id, sp.meeting_id, m.title, m.started_at, sp.label, sp.display_name,
+                    sp.person_id, sp.auto_labeled, m.audio_path IS NOT NULL, t.ms,
+                    sp.auto_labeled = 0 AND sp.review_dismissed = 1 AS dismissed
+             FROM speakers sp
+             JOIN meetings m ON m.id = sp.meeting_id
+             JOIN talk t ON t.speaker_id = sp.id
+             WHERE {ASKABLE} AND t.ms >= ?1
+             ORDER BY dismissed, sp.auto_labeled, m.started_at DESC, sp.label"
+        ))?;
+        let mut speakers = stmt
+            .query_map(params![REVIEW_MIN_TALK_MS], |row| {
+                Ok(ReviewSpeaker {
+                    speaker_id: row.get(0)?,
+                    meeting_id: row.get(1)?,
+                    meeting_title: row.get(2)?,
+                    started_at: row.get(3)?,
+                    label: row.get(4)?,
+                    display_name: row.get(5)?,
+                    person_id: row.get(6)?,
+                    auto_labeled: row.get::<_, i64>(7)? != 0,
+                    has_audio: row.get::<_, i64>(8)? != 0,
+                    talk_ms: row.get(9)?,
+                    dismissed: row.get::<_, i64>(10)? != 0,
+                    clips: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        if speakers.is_empty() {
+            return Ok(speakers);
+        }
+
+        // Each one's longest lines, in one pass.
+        let mut stmt = conn.prepare(&format!(
+            "SELECT speaker_id, id, start_ms, end_ms, text FROM (
+                 SELECT s.speaker_id, s.id, s.start_ms, s.end_ms, s.text,
+                        ROW_NUMBER() OVER (PARTITION BY s.speaker_id
+                                           ORDER BY s.end_ms - s.start_ms DESC, s.start_ms) AS rn
+                 FROM segments s
+                 WHERE s.speaker_id IN (SELECT sp.id FROM speakers sp
+                                        JOIN meetings m ON m.id = sp.meeting_id
+                                        WHERE {ASKABLE}))
+             WHERE rn <= ?1
+             ORDER BY speaker_id, start_ms"
+        ))?;
+        let mut clips: HashMap<i64, Vec<SpeakerClip>> = HashMap::new();
+        let rows = stmt.query_map(params![REVIEW_CLIPS], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                SpeakerClip {
+                    segment_id: row.get(1)?,
+                    start_ms: row.get(2)?,
+                    end_ms: row.get(3)?,
+                    text: row.get(4)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (speaker_id, clip) = row?;
+            clips.entry(speaker_id).or_default().push(clip);
+        }
+        for speaker in &mut speakers {
+            speaker.clips = clips.remove(&speaker.speaker_id).unwrap_or_default();
+        }
+        Ok(speakers)
+    }
+
+    /// Meeting id → how many of its speakers still need the user (only
+    /// meetings that have any).
+    pub fn review_counts(&self) -> Result<HashMap<i64, ReviewCount>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "WITH {TALK_CTE}
+             SELECT sp.meeting_id, SUM(sp.auto_labeled = 0), SUM(sp.auto_labeled = 1)
+             FROM speakers sp
+             JOIN meetings m ON m.id = sp.meeting_id
+             JOIN talk t ON t.speaker_id = sp.id
+             WHERE {NEEDS_REVIEW} AND t.ms >= ?1
+             GROUP BY sp.meeting_id"
+        ))?;
+        let rows = stmt
+            .query_map(params![REVIEW_MIN_TALK_MS], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    ReviewCount {
+                        unnamed: row.get(1)?,
+                        guessed: row.get(2)?,
+                    },
+                ))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(rows)
+    }
+
+    /// Live meetings with at least one speaker still waiting for the user,
+    /// newest first (the Meetings list's "Needs review" filter).
+    pub fn meetings_needing_review(&self) -> Result<Vec<Meeting>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "WITH {TALK_CTE}
+             SELECT {} FROM meetings WHERE id IN (
+                 SELECT sp.meeting_id FROM speakers sp
+                 JOIN meetings m ON m.id = sp.meeting_id
+                 JOIN talk t ON t.speaker_id = sp.id
+                 WHERE {NEEDS_REVIEW} AND t.ms >= ?1)
+             ORDER BY started_at DESC",
+            Self::MEETING_COLS
+        ))?;
+        let rows = stmt
+            .query_map(params![REVIEW_MIN_TALK_MS], Self::row_to_meeting)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     // ---------- people (enrolled voice prints) ----------
@@ -1880,6 +2217,8 @@ mod tests {
         connection
             .execute_batch(
                 "DROP TABLE pipeline_jobs;
+                 DROP TABLE speaker_rejections;
+                 ALTER TABLE speakers DROP COLUMN review_dismissed;
                  ALTER TABLE meetings DROP COLUMN title_source;
                  ALTER TABLE meetings DROP COLUMN ai_summary;
                  ALTER TABLE meetings DROP COLUMN ai_summary_at;
@@ -1910,7 +2249,9 @@ mod tests {
         let connection = Connection::open(&path).unwrap();
         connection
             .execute_batch(
-                "ALTER TABLE meetings DROP COLUMN title_source;
+                "DROP TABLE speaker_rejections;
+                 ALTER TABLE speakers DROP COLUMN review_dismissed;
+                 ALTER TABLE meetings DROP COLUMN title_source;
                  ALTER TABLE meetings DROP COLUMN ai_summary;
                  ALTER TABLE meetings DROP COLUMN ai_summary_at;
                  ALTER TABLE meetings DROP COLUMN ai_summary_stale;
@@ -1940,7 +2281,7 @@ mod tests {
             let version: i32 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(version, 6);
+            assert_eq!(version, SCHEMA_VERSION);
         }
         let meetings = db.list_meetings(0, 10).unwrap();
         let source = |title: &str| {
@@ -1967,6 +2308,158 @@ mod tests {
         drop(db);
         let db = Db::open(&path).unwrap();
         assert_eq!(db.list_meetings(0, 10).unwrap().len(), 4);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A real v6 layout (today's minus the v7 review answers) with a
+    /// speaker row, reopened: the speaker keeps everything and is not set
+    /// aside; the new table works under the old rows.
+    #[test]
+    fn version_six_database_migrates_additively_to_seven() {
+        let (db, dir) = test_db("v6");
+        let path = dir.join("test.db");
+        drop(db);
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE speaker_rejections;
+                 ALTER TABLE speakers DROP COLUMN review_dismissed;
+                 PRAGMA user_version = 6;
+                 INSERT INTO meetings (started_at, title, status, trigger)
+                   VALUES ('2026-08-01T12:00:00Z', 'Old', 'transcribed', 'auto');
+                 INSERT INTO speakers (meeting_id, label, display_name, auto_labeled)
+                   VALUES (1, 'S1', 'Speaker 1', 0);
+                 INSERT INTO segments (meeting_id, speaker_id, track, start_ms, end_ms, text)
+                   VALUES (1, 1, 'loopback', 0, 5000, 'hello there');",
+            )
+            .unwrap();
+        drop(connection);
+
+        let db = Db::open(&path).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            let version: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 7);
+        }
+        let speaker = &db.get_speakers(1).unwrap()[0];
+        assert_eq!(speaker.display_name, "Speaker 1");
+        assert!(!speaker.review_dismissed);
+        assert_eq!(db.speakers_to_review().unwrap().len(), 1);
+        assert!(db.speaker_rejections().unwrap().is_empty());
+        drop(db);
+        // Opening again is a no-op.
+        drop(Db::open(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_aside_speakers_leave_the_counts_until_named_or_brought_back() {
+        let (db, dir) = test_db("review-dismiss");
+        let (meeting, speaker) = add_remote_speaker(
+            &db,
+            "One",
+            "S1",
+            "Speaker 1",
+            vec![1.0, 0.0],
+            5.0,
+            None,
+            false,
+        );
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO segments (meeting_id, speaker_id, track, start_ms, end_ms, text)
+                 VALUES (?1, ?2, 'loopback', 0, 5000, 'hi')",
+                params![meeting, speaker],
+            )
+            .unwrap();
+        assert_eq!(db.review_counts().unwrap()[&meeting].unnamed, 1);
+
+        assert_eq!(db.set_review_dismissed(&[speaker], true).unwrap(), 1);
+        assert_eq!(db.set_review_dismissed(&[speaker], true).unwrap(), 0);
+        assert!(db.review_counts().unwrap().is_empty());
+        assert!(db.meetings_needing_review().unwrap().is_empty());
+        // Still listed, apart, for "Ask again".
+        let queue = db.speakers_to_review().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert!(queue[0].dismissed);
+        assert!(db.get_speakers(meeting).unwrap()[0].review_dismissed);
+
+        // Brought back.
+        db.set_review_dismissed(&[speaker], false).unwrap();
+        assert_eq!(db.review_counts().unwrap()[&meeting].unnamed, 1);
+        // Naming clears it too.
+        db.set_review_dismissed(&[speaker], true).unwrap();
+        db.rename_speaker(speaker, "Speaker 1", false).unwrap();
+        assert!(!db.get_speakers(meeting).unwrap()[0].review_dismissed);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_guesses_are_never_guessed_again() {
+        let (db, dir) = test_db("review-reject");
+        let (_, a) = add_remote_speaker(
+            &db,
+            "A",
+            "S1",
+            "Speaker 1",
+            vec![1.0, 0.0],
+            5.0,
+            None,
+            false,
+        );
+        let alice = db.rename_speaker(a, "Alice", true).unwrap().unwrap();
+        let (_, b) = add_remote_speaker(
+            &db,
+            "B",
+            "S1",
+            "Speaker 1",
+            vec![0.8, 0.6],
+            5.0,
+            None,
+            false,
+        );
+        let bob = db.rename_speaker(b, "Bob", true).unwrap().unwrap();
+        // Closest to Alice, close enough to Bob too.
+        let (meeting, guess) = add_remote_speaker(
+            &db,
+            "C",
+            "S1",
+            "Alice",
+            vec![0.98, 0.2],
+            5.0,
+            Some(alice),
+            true,
+        );
+
+        assert_eq!(db.reject_auto_label(guess).unwrap(), Some(alice));
+        // No longer a guess: a second reject does nothing.
+        assert_eq!(db.reject_auto_label(guess).unwrap(), None);
+        let speaker = db.get_speakers(meeting).unwrap().remove(0);
+        assert_eq!(speaker.display_name, "Speaker 1");
+        assert_eq!(speaker.person_id, None);
+        assert!(!speaker.auto_labeled && speaker.review_dismissed);
+        assert_eq!(
+            db.speaker_rejections().unwrap()[&guess],
+            HashSet::from([alice])
+        );
+        // A direct attempt to guess Alice again is refused.
+        assert!(!db.set_auto_match(guess, "Alice", Some(alice)).unwrap());
+
+        // Re-matching skips Alice and lands on Bob — a new guess, so asked.
+        crate::speaker_id::rematch_all(&db, 0.5).unwrap();
+        let speaker = db.get_speakers(meeting).unwrap().remove(0);
+        assert_eq!(speaker.person_id, Some(bob));
+        assert!(speaker.auto_labeled);
+
+        // Forgetting Alice drops the rejection with her.
+        db.delete_person(alice).unwrap();
+        assert!(db.speaker_rejections().unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2466,6 +2959,180 @@ mod tests {
                 ("Kept", "loopback", Some("Speaker 1"), "second"),
             ]
         );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn remote_speaker(label: &str, name: &str, person_id: Option<i64>, auto: bool) -> NewSpeaker {
+        NewSpeaker {
+            label: label.into(),
+            display_name: name.into(),
+            embedding: Some(vec![1.0, 0.0]),
+            emb_seconds: 6.0,
+            person_id,
+            auto_labeled: auto,
+        }
+    }
+
+    fn line(label: &str, start_ms: i64, end_ms: i64, text: &str) -> NewSegment {
+        NewSegment {
+            speaker_label: Some(label.into()),
+            track: if label == "me" { "mic" } else { "loopback" }.into(),
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn review_lists_unnamed_speakers_then_guesses() {
+        let (db, dir) = test_db("review-queue");
+        // A named person, from an explicit rename in an older meeting.
+        let named = db
+            .create_meeting("Named", "2026-07-30T09:00:00Z", "manual")
+            .unwrap();
+        db.replace_transcript(
+            named,
+            &[remote_speaker("S1", "Speaker 1", None, false)],
+            &[line("S1", 0, 6_000, "hello")],
+            "test",
+        )
+        .unwrap();
+        let alice_speaker = db.get_speakers(named).unwrap()[0].id;
+        let alice = db
+            .rename_speaker(alice_speaker, "Alice", true)
+            .unwrap()
+            .unwrap();
+
+        // Older meeting: an unnamed speaker (with four lines), a named one
+        // and a stray with too little speech.
+        let older = db
+            .create_meeting("Older", "2026-08-01T09:00:00Z", "manual")
+            .unwrap();
+        db.set_audio_path(older, "older.opus").unwrap();
+        db.replace_transcript(
+            older,
+            &[
+                remote_speaker("S1", "Speaker 1", None, false),
+                remote_speaker("S2", "Bob", None, false),
+                remote_speaker("S3", "Speaker 3", None, false),
+            ],
+            &[
+                line("S1", 0, 1_000, "short"),
+                line("S1", 2_000, 6_000, "longest"),
+                line("S2", 6_000, 9_000, "bob talks"),
+                line("S1", 10_000, 12_000, "middle"),
+                line("S1", 13_000, 16_000, "second"),
+                line("S3", 17_000, 18_000, "stray"),
+            ],
+            "test",
+        )
+        .unwrap();
+        // Newer meeting: a ≈ guess.
+        let newer = db
+            .create_meeting("Newer", "2026-08-02T09:00:00Z", "manual")
+            .unwrap();
+        db.replace_transcript(
+            newer,
+            &[remote_speaker("S1", "Alice", Some(alice), true)],
+            &[line("S1", 0, 5_000, "guess me")],
+            "test",
+        )
+        .unwrap();
+
+        let queue = db.speakers_to_review().unwrap();
+        let summary: Vec<(i64, &str, bool)> = queue
+            .iter()
+            .map(|s| (s.meeting_id, s.label.as_str(), s.auto_labeled))
+            .collect();
+        assert_eq!(summary, vec![(older, "S1", false), (newer, "S1", true)]);
+        let unnamed = &queue[0];
+        assert!(unnamed.has_audio);
+        assert_eq!(unnamed.talk_ms, 10_000);
+        assert_eq!(unnamed.meeting_title, "Older");
+        let texts: Vec<&str> = unnamed.clips.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["longest", "middle", "second"]);
+        assert_eq!(queue[1].person_id, Some(alice));
+        assert!(!queue[1].has_audio);
+
+        let counts = db.review_counts().unwrap();
+        assert_eq!(counts.len(), 2);
+        assert_eq!(
+            counts[&older],
+            ReviewCount {
+                unnamed: 1,
+                guessed: 0
+            }
+        );
+        assert_eq!(counts[&newer].guessed, 1);
+        let ids: Vec<i64> = db
+            .meetings_needing_review()
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec![newer, older]);
+
+        // Binned meetings drop out.
+        db.soft_delete_meeting(older).unwrap();
+        assert_eq!(db.speakers_to_review().unwrap().len(), 1);
+        assert!(!db.review_counts().unwrap().contains_key(&older));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirming_a_guess_links_it_and_teaches_the_print() {
+        let (db, dir) = test_db("review-confirm");
+        let (_, first) = add_remote_speaker(
+            &db,
+            "One",
+            "S1",
+            "Speaker 1",
+            vec![1.0, 0.0],
+            5.0,
+            None,
+            false,
+        );
+        let alice = db.rename_speaker(first, "Alice", true).unwrap().unwrap();
+        let (_, guess) = add_remote_speaker(
+            &db,
+            "Two",
+            "S1",
+            "Alice",
+            vec![0.0, 1.0],
+            3.0,
+            Some(alice),
+            true,
+        );
+        let (_, unnamed) = add_remote_speaker(
+            &db,
+            "Three",
+            "S1",
+            "Speaker 1",
+            vec![0.0, 1.0],
+            3.0,
+            None,
+            false,
+        );
+        assert!((person(&db, "Alice").sample_seconds - 5.0).abs() < 1e-9);
+
+        // Not a guess: untouched.
+        assert_eq!(db.confirm_auto_labels(&[unnamed, first]).unwrap(), 0);
+        assert_eq!(db.confirm_auto_labels(&[guess]).unwrap(), 1);
+        let confirmed = db
+            .speakers_with_embeddings()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == guess)
+            .unwrap();
+        assert!(!confirmed.auto_labeled);
+        assert_eq!(confirmed.person_id, Some(alice));
+        assert_eq!(confirmed.display_name, "Alice");
+        let alice_row = person(&db, "Alice");
+        assert!((alice_row.sample_seconds - 8.0).abs() < 1e-9);
+        // Confirming again changes nothing.
+        assert_eq!(db.confirm_auto_labels(&[guess]).unwrap(), 0);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -48,11 +48,22 @@ jobs:
       - name: Rerun the ort-sys build script
         run: if (Test-Path target) { Get-ChildItem target/*/.fingerprint/ort-sys-* -Directory | Remove-Item -Recurse -Force }
 
-      # Prebuilt binary (compiling it took ~6 minutes per run).
+      # Prebuilt binary (compiling it took ~6 minutes per run), hash-pinned.
+      # Not taiki-e/install-action: since 2026-12 its bash script finds no
+      # `unzip` on windows-latest and fails; PowerShell unpacks the zip itself.
       - name: Install RustSec audit tool
-        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
-        with:
-          tool: cargo-audit@0.22.2
+        env:
+          AUDIT_VERSION: 0.22.2
+          AUDIT_SHA256: 0a7316540862c13d954f648917ceacca593747baed6eec180fafa590be2710ab
+        run: |
+          $name = "cargo-audit-x86_64-pc-windows-msvc-v$env:AUDIT_VERSION"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest -Uri "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v$env:AUDIT_VERSION/$name.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash
+          if ($hash -ne $env:AUDIT_SHA256) { throw "cargo-audit zip hash mismatch: $hash" }
+          Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
+          Copy-Item (Join-Path $env:RUNNER_TEMP "$name\cargo-audit.exe") (Join-Path $env:USERPROFILE '.cargo\bin\cargo-audit.exe') -Force
+          cargo audit --version
 
       # RUSTSEC-2024-0429 (glib, unsound) is reached only through muda's Linux
       # GTK backend (tray-icon) and is never compiled on Windows. The

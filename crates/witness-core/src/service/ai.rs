@@ -1518,6 +1518,7 @@ mod tests {
             display_name: "Alice".into(),
             person_id: None,
             auto_labeled: false,
+            review_dismissed: false,
         }];
         let seg = |speaker_id, track: &str, start_ms, text: &str| Segment {
             id: 0,

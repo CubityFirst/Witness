@@ -1,7 +1,7 @@
 //! DTOs returned by `AppCore` (formerly the Tauri command return types).
 //! Shapes are unchanged; `Serialize` stays for diagnostics and tests.
 
-use crate::db::{Bookmark, Meeting, Segment, Speaker};
+use crate::db::{Bookmark, Meeting, ReviewSpeaker, Segment, Speaker};
 use crate::events;
 use serde::Serialize;
 
@@ -121,6 +121,17 @@ pub struct GpuStatus {
 pub struct AudioDevices {
     pub render: Vec<crate::audio_capture::AudioDevice>,
     pub capture: Vec<crate::audio_capture::AudioDevice>,
+}
+
+/// One speaker of the review queue (`AppCore::speaker_review`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewItem {
+    pub speaker: ReviewSpeaker,
+    /// The meeting's archived recording, when it is there to play clips from.
+    pub audio: Option<std::path::PathBuf>,
+    /// An unnamed speaker's closest enrolled voice, when it comes near the
+    /// auto-match threshold without reaching it ("Sounds like Alice?").
+    pub closest: Option<String>,
 }
 
 /// One page (40 hits) of full-text search with the Search view's filters.

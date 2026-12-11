@@ -127,7 +127,8 @@ honours `/P /UPDATE /R /ARGS /S /NS`, the per-user install location
       right-to-left display, notes spellcheck, cross-row selection in long
       transcripts — use Export → Copy to clipboard); and that choosing "uninstall first"
       in the GUI installer over 0.2.1 removes shortcuts and autostart, as it
-      always has. Releases that raise the database schema (0.3.0: schema 6)
+      always has. Releases that raise the database schema (0.3.0: schema 6;
+      the release that ships Review speakers: schema 7)
       must also say that older versions cannot open the migrated database
       and that their backups cannot be restored into older versions.
 - [ ] Preserve build logs and test evidence.
@@ -174,6 +175,17 @@ tag with `cargo run -p xtask -- version` and `xtask dist --sign` instead —
 and if that tag predates a schema the broken release introduced, give it the
 same treatment (accept the newer additive schema, keep its invariants, test
 it in the rollback worktree).
+
+Schema 7 (Review speakers) is additive the same way: `speakers` gains
+`review_dismissed` (default 0) and a new `speaker_rejections` table
+cascades from `speakers` and `people`. A 0.3.x tag that predates it only
+needs its `SCHEMA_VERSION` check to accept 7: it names every column it
+reads, its `replace_transcript` / `delete_person` deletes cascade through
+the new table, and a speaker it renames keeps a stale `review_dismissed`
+that only hides it from review while it is still "Speaker N" (harmless).
+Its re-matcher ignores rejections, so it may guess a rejected person again;
+say so in the rollback notes. The 0.2.1 patch above accepts schema 6 only
+and must be extended to 7 before it is used again.
 
 Side effects of running the patched 0.2.1 on a schema-6 database (all
 benign; say so in the release notes):
