@@ -204,7 +204,8 @@ struct BarModel {
 fn active_nav(view: &View, split_list: Option<&View>) -> Option<NavItem> {
     match split_list.unwrap_or(view) {
         View::Meetings => Some(NavItem::Meetings),
-        View::People => Some(NavItem::People),
+        // Review is People's sub-page.
+        View::People | View::Review => Some(NavItem::People),
         View::Stats => Some(NavItem::Stats),
         View::Settings => Some(NavItem::Settings),
         View::Transcript { .. } | View::Search { .. } => None,

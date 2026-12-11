@@ -270,6 +270,8 @@ fn default_name_for(label: &str) -> String {
 /// Returns how many speaker rows changed.
 pub fn rematch_all(db: &crate::db::Db, threshold: f32) -> Result<usize> {
     let people = db.list_people()?;
+    // "Not this person" answers from the review queue: never re-guessed.
+    let rejections = db.speaker_rejections()?;
     let mut changed = 0usize;
     for sp in db.speakers_with_embeddings()? {
         // Eligible: previously auto-labeled, or still wearing the default
@@ -281,7 +283,19 @@ pub fn rematch_all(db: &crate::db::Db, threshold: f32) -> Result<usize> {
         let Some(embedding) = db.get_embedding_only(sp.id)? else {
             continue;
         };
-        match best_match(&people, &embedding, threshold) {
+        let allowed: Vec<crate::db::Person>;
+        let pool = match rejections.get(&sp.id) {
+            Some(rejected) => {
+                allowed = people
+                    .iter()
+                    .filter(|p| !rejected.contains(&p.id))
+                    .cloned()
+                    .collect();
+                &allowed
+            }
+            None => &people,
+        };
+        match best_match(pool, &embedding, threshold) {
             Some((pid, name, _sim)) => {
                 if sp.person_id != Some(pid) || sp.display_name != name {
                     changed += usize::from(db.set_auto_match(sp.id, &name, Some(pid))?);

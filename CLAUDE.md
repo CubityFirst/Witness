@@ -70,7 +70,11 @@ repair, orphan recovery, bin purge) is `service/startup.rs`.
 
 UI (`crates/witness`): eframe 0.36 (glow renderer), no router — a `View` enum
 in `ui/mod.rs` (`ActiveView` owns the live view). Views in `ui/views/`:
-Meetings (+ recycle bin), People (stats + weekly trend + name filter), Stats
+Meetings (+ recycle bin, "Speakers to review" filter + row counts), People
+(stats + weekly trend + name filter + review callout), Review (`review.rs`:
+Review speakers — unnamed speakers, then the ≈ guesses grouped per person
+with "Confirm all"; each card plays its longest lines through the shared
+player, stopping at the line's end), Stats
 (`stats.rs`: archive-wide fun insights from `witness_core::stats` — who you
 meet, talk balance, filler words, word clouds, the week grid; one
 `AppCore::stats_report` pass per load), Transcript (+
@@ -104,7 +108,7 @@ dialogs, system metrics). Playback is `witness_core::player`: a seekable Ogg
 Opus reader (raw stereo exactly as stored), a WASAPI shared-mode render
 thread and an in-house WSOLA time-stretch (speed) — no extra crates.
 
-## Data model (SQLite, WAL, `PRAGMA user_version` = 6)
+## Data model (SQLite, WAL, `PRAGMA user_version` = 7)
 
 - `meetings(id, started_at, ended_at, title, audio_path, duration_ms,
   status, engine, trigger, notes, deleted_at, title_source, ai_summary,
@@ -127,8 +131,16 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
 - `pipeline_jobs(meeting_id, transcribe, engine, queued_at, attempts,
   last_error, revision)` — the durable processing queue.
 - `speakers(id, meeting_id, label, display_name, person_id, auto_labeled,
-  embedding, emb_seconds)` — label is immutable ('me', 'S1'..'S8');
-  `embedding` = this speaker's voice print in this meeting.
+  embedding, emb_seconds, review_dismissed)` — label is immutable ('me',
+  'S1'..'S8'); `embedding` = this speaker's voice print in this meeting;
+  `review_dismissed` = the user doesn't know who this unnamed speaker is
+  (Review speakers → "Don't know"; cleared by any rename).
+- `speaker_rejections(speaker_id, person_id)` — "this voice is not that
+  person" (rejecting a ≈ guess); re-matching and the closest-voice hint
+  skip those people for that speaker. Both cascade with their rows, so
+  retranscription (new speaker rows) asks afresh. v6→v7 is additive (one
+  `ADD COLUMN` + the table); a 0.3.x ≤ 0.3.2 build refuses schema 7, so a
+  rollback to one needs the RELEASE_CHECKLIST treatment.
 - `people(id, name UNIQUE, embedding, sample_seconds, created_at)` —
   enrolled voice prints, L2-normalized f32 LE blobs.
 - `segments(id, meeting_id, speaker_id, track, start_ms, end_ms, text)` +
@@ -175,6 +187,19 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
   `speaker_id::rematch_all` retro-labels all stored per-speaker embeddings
   after any enrollment change — pure cosine over the DB, no audio.
   Retranscription carries user-set names forward by label.
+- **"Needs review" = one rule** (`db::NEEDS_REVIEW`, mirrored by the
+  transcript strip's `pending_speakers`): a remote speaker in a live
+  meeting that is still "Speaker N" with no person, or only auto-labeled
+  (≈), with ≥ `REVIEW_MIN_TALK_MS` of speech. It drives the Review page,
+  the Meetings badges + filter, People's callout and the transcript's
+  "speakers to review" strip. Confirming a guess (`confirm_auto_labels`)
+  keeps the name and person and makes the link explicit (its print joins
+  the person's); naming goes through `rename_speaker`. "Don't know" sets
+  an unnamed speaker aside (`review_dismissed`, still listed under "Set
+  aside"); on a guess it also records a rejection (`reject_auto_label`:
+  back to "Speaker N", set aside, never guessed as that person again —
+  `set_auto_match` refuses it too). A later guess about a set-aside voice
+  is new information, so it asks again.
 - **Recycle bin over hard delete**: delete = `deleted_at` timestamp
   (excluded from list/search/stats/recovery), restore/purge in the bin UI,
   30-day auto-purge. Shift-click skips confirmations (in-app modal,

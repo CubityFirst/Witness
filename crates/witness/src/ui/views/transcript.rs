@@ -45,6 +45,7 @@
 
 use super::ai_summary::{self, SummaryAction, SummaryInput};
 use super::player_bar::{self, PlayerBarState, Timeline, TimelineSpan, TimelineSpeaker};
+use super::review::{self as review_kit, ClipPlay};
 use crate::bridge::{OpDone, Task};
 use crate::model::AiTaskState;
 use crate::platform::dialogs::{self, SaveFileRequest};
@@ -306,6 +307,84 @@ fn who<'a>(detail: &'a MeetingDetail, index: &HashMap<i64, usize>, seg: &'a Segm
         name,
         auto: speaker.is_some_and(|s| s.auto_labeled),
     }
+}
+
+/// A speaker of this meeting still waiting for the user, for the review
+/// strip: the same rule as the review queue (`Db::speakers_to_review`).
+#[derive(Debug, Clone, PartialEq)]
+struct PendingSpeaker {
+    speaker_id: i64,
+    label: String,
+    name: String,
+    /// A voice-matching guess (≈) rather than an unnamed speaker.
+    guess: bool,
+    talk_ms: i64,
+    /// Their first line: (segment index, segment id), where "Name…" opens
+    /// the rename field.
+    first: (usize, i64),
+    /// Their longest line, the clip to play: (segment index, segment id,
+    /// start, end).
+    longest: (usize, i64, i64, i64),
+}
+
+/// This meeting's speakers still waiting for the user: unnamed ones first,
+/// then the guesses, each by label.
+fn pending_speakers(detail: &MeetingDetail) -> Vec<PendingSpeaker> {
+    let mut pending: Vec<PendingSpeaker> = Vec::new();
+    for speaker in &detail.speakers {
+        let default_name = speaker
+            .label
+            .strip_prefix('S')
+            .map_or_else(|| speaker.label.clone(), |n| format!("Speaker {n}"));
+        // Set aside ("Don't know" on Review speakers): not asked here either.
+        let unnamed = speaker.person_id.is_none()
+            && speaker.display_name == default_name
+            && !speaker.review_dismissed;
+        if speaker.label == "me" || !(speaker.auto_labeled || unnamed) {
+            continue;
+        }
+        let mut talk_ms = 0;
+        let mut first = None;
+        let mut longest: Option<(usize, i64, i64, i64)> = None;
+        for (idx, seg) in detail.segments.iter().enumerate() {
+            if seg.speaker_id != Some(speaker.id) {
+                continue;
+            }
+            talk_ms += seg.end_ms - seg.start_ms;
+            first.get_or_insert((idx, seg.id));
+            if longest.is_none_or(|(_, _, s, e)| seg.end_ms - seg.start_ms > e - s) {
+                longest = Some((idx, seg.id, seg.start_ms, seg.end_ms));
+            }
+        }
+        let (Some(first), Some(longest)) = (first, longest) else {
+            continue;
+        };
+        if talk_ms < witness_core::db::REVIEW_MIN_TALK_MS {
+            continue;
+        }
+        pending.push(PendingSpeaker {
+            speaker_id: speaker.id,
+            label: speaker.label.clone(),
+            name: speaker.display_name.clone(),
+            guess: speaker.auto_labeled,
+            talk_ms,
+            first,
+            longest,
+        });
+    }
+    pending.sort_by(|a, b| a.guess.cmp(&b.guess).then_with(|| a.label.cmp(&b.label)));
+    pending
+}
+
+/// What the review strip asked for this pass.
+#[derive(Debug, Clone, PartialEq)]
+enum StripAction {
+    Play(PendingSpeaker),
+    Stop,
+    Name(PendingSpeaker),
+    Confirm(PendingSpeaker),
+    Hide,
+    ReviewAll,
 }
 
 /// One entry of the speaker stats bar.
@@ -2426,6 +2505,10 @@ struct TranscriptState {
 
     title_edit: Option<LineEdit>,
     speaker_edit: Option<SpeakerEdit>,
+    /// A speaker's line playing from the review strip (stops at its end).
+    clip: Option<ClipPlay>,
+    /// The review strip was closed for this visit.
+    review_hidden: bool,
     bookmark_edit: Option<BookmarkEdit>,
     people: Vec<PersonInfo>,
     people_task: Option<Task<CoreResult<Vec<PersonInfo>>>>,
@@ -2507,6 +2590,8 @@ impl TranscriptState {
             pending_seek_ms: None,
             title_edit: None,
             speaker_edit: None,
+            clip: None,
+            review_hidden: false,
             bookmark_edit: None,
             people: Vec::new(),
             people_task: None,
@@ -2569,6 +2654,9 @@ impl TranscriptState {
         if playable {
             self.track_position(&snap);
             self.player_keys(&ctx, cx);
+            review_kit::track_clip(&ctx, cx, &mut self.clip);
+        } else {
+            self.clip = None;
         }
         self.detect_user_scroll(&ctx);
 
@@ -3351,6 +3439,13 @@ impl TranscriptState {
     fn content(&mut self, ui: &mut egui::Ui, cx: &mut UiCtx, playback: &Playback) -> ListOutput {
         self.header(ui, cx);
         self.speaker_summary(ui);
+        let strip = self.review_strip(ui, *playback == Playback::Playable);
+        let mut strip_actions = Vec::new();
+        for action in strip {
+            if let Some(row_action) = self.apply_strip(cx, action) {
+                strip_actions.push(row_action);
+            }
+        }
 
         let status = self
             .detail
@@ -3438,7 +3533,175 @@ impl TranscriptState {
                 .as_ref()
                 .filter(|f| !find_needle(&f.query).is_empty()),
         };
-        self.list.show(ui, &mut rc, self.scroll_req)
+        let mut out = self.list.show(ui, &mut rc, self.scroll_req);
+        // After the rows' own: a strip "Name…" opens the editor this pass.
+        out.actions.extend(strip_actions);
+        out
+    }
+
+    /// "Speakers to review": this meeting's unnamed speakers and ≈
+    /// guesses, each with a clip of their longest line, "Name…" (the
+    /// rename field on their first line) and, for a guess, "Confirm".
+    /// Closable for the visit; gone once everyone has a confirmed name.
+    fn review_strip(&mut self, ui: &mut egui::Ui, playable: bool) -> Vec<StripAction> {
+        let mut actions = Vec::new();
+        if self.review_hidden {
+            return actions;
+        }
+        let Some(detail) = self.detail.as_ref() else {
+            return actions;
+        };
+        let pending = pending_speakers(detail);
+        if pending.is_empty() {
+            return actions;
+        }
+        let playing = self.clip.as_ref().map(|c| c.segment_id);
+        widgets::group(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = theme::S2;
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_btn(ui, ph::X, 14.0, "Hide for now").clicked() {
+                        actions.push(StripAction::Hide);
+                    }
+                    if widgets::btn_ghost(ui, "Review all")
+                        .on_hover_text("Speakers to review across every meeting")
+                        .clicked()
+                    {
+                        actions.push(StripAction::ReviewAll);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let title = if pending.len() == 1 {
+                            "1 speaker to review".to_owned()
+                        } else {
+                            format!("{} speakers to review", pending.len())
+                        };
+                        widgets::elide(ui, &title, theme::semibold(13.5), pal().text);
+                    });
+                });
+            });
+            for speaker in &pending {
+                ui.push_id(("review-strip", speaker.speaker_id), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if speaker.guess {
+                                if widgets::btn_ghost(ui, "Rename").clicked() {
+                                    actions.push(StripAction::Name(speaker.clone()));
+                                }
+                                let confirm = widgets::btn(ui, "Confirm")
+                                    .on_hover_text(format!("Yes, this is {}", speaker.name));
+                                if confirm.clicked() {
+                                    actions.push(StripAction::Confirm(speaker.clone()));
+                                }
+                            } else if widgets::btn(ui, "Name…").clicked() {
+                                actions.push(StripAction::Name(speaker.clone()));
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                if playable {
+                                    let on = playing == Some(speaker.longest.1);
+                                    let label = if on {
+                                        format!("Stop {}", speaker.name)
+                                    } else {
+                                        format!("Play a line of {}", speaker.name)
+                                    };
+                                    if review_kit::clip_button(ui, on, &label).clicked() {
+                                        actions.push(if on {
+                                            StripAction::Stop
+                                        } else {
+                                            StripAction::Play(speaker.clone())
+                                        });
+                                    }
+                                }
+                                let name = if speaker.guess {
+                                    format!("≈ {}", speaker.name)
+                                } else {
+                                    speaker.name.clone()
+                                };
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    &name,
+                                    0.0,
+                                    egui::TextFormat::simple(
+                                        theme::semibold(13.0),
+                                        speaker_text(&speaker.label),
+                                    ),
+                                );
+                                job.append(
+                                    &format!(" · {} speaking", fmt_duration(Some(speaker.talk_ms))),
+                                    0.0,
+                                    egui::TextFormat::simple(
+                                        theme::regular(12.5),
+                                        pal().text_muted,
+                                    ),
+                                );
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                    ui.available_width().max(10.0),
+                                );
+                                ui.add(egui::Label::new(job).selectable(false));
+                            });
+                        });
+                    });
+                });
+            }
+        });
+        widgets::gap(ui, theme::S3);
+        actions
+    }
+
+    /// A speaker filter that hides this speaker's lines is cleared (the
+    /// strip is about to scroll to one of them).
+    fn reveal_speaker(&mut self, speaker_id: i64) {
+        if !self.filter.is_empty() && !self.filter.contains(&SpeakerKey::Speaker(speaker_id)) {
+            self.filter_click = Some(None);
+        }
+    }
+
+    /// Run a strip action; "Name…" comes back as the row action that opens
+    /// the rename field (routed with the rows' own).
+    fn apply_strip(&mut self, cx: &mut UiCtx, action: StripAction) -> Option<RowAction> {
+        match action {
+            StripAction::Play(speaker) => {
+                let (idx, seg_id, start, end) = speaker.longest;
+                self.reveal_speaker(speaker.speaker_id);
+                cx.player.seek_ms(u64::try_from(start).unwrap_or(0));
+                self.play(cx, PlayOrigin::Seek);
+                // Like clicking the line: highlight it and scroll to it
+                // (the player bar and Space still stop it; so does its end).
+                self.active = Some(idx);
+                self.follow = true;
+                self.scroll_req = Some(ScrollReq::new(idx, true, true));
+                self.clip = Some(ClipPlay::new(seg_id, start, end));
+                None
+            }
+            StripAction::Stop => {
+                cx.player.pause();
+                self.clip = None;
+                None
+            }
+            StripAction::Name(speaker) => {
+                let (idx, seg_id) = speaker.first;
+                // The field opens on their first line: show it.
+                self.reveal_speaker(speaker.speaker_id);
+                self.follow = false;
+                self.scroll_req = Some(ScrollReq::new(idx, true, true));
+                Some(RowAction::OpenSpeaker {
+                    speaker_id: speaker.speaker_id,
+                    seg_id,
+                })
+            }
+            StripAction::Confirm(speaker) => {
+                let state = SpeakerEdit::new(speaker.speaker_id, speaker.first.1, &speaker.name);
+                self.commit_speaker(cx, state, speaker.name);
+                None
+            }
+            StripAction::Hide => {
+                self.review_hidden = true;
+                None
+            }
+            StripAction::ReviewAll => {
+                cx.nav.go(View::Review);
+                None
+            }
+        }
     }
 
     /// Back, the title (elided; double-click or the pencil renames) over
@@ -5033,6 +5296,7 @@ fn synthetic_detail(meeting_id: i64, count: usize) -> MeetingDetail {
         display_name: name.into(),
         person_id: None,
         auto_labeled: auto,
+        review_dismissed: false,
     })
     .collect::<Vec<_>>();
     let mut segments = Vec::with_capacity(count);
@@ -5115,6 +5379,61 @@ mod tests {
             end_ms: start_ms + 1_000,
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn pending_speakers_are_unnamed_first_then_guesses() {
+        let speaker = |id: i64, label: &str, name: &str, person: Option<i64>, auto: bool| Speaker {
+            id,
+            meeting_id: 1,
+            label: label.into(),
+            display_name: name.into(),
+            person_id: person,
+            auto_labeled: auto,
+            review_dismissed: false,
+        };
+        let line = |id: i64, speaker_id: i64, start_ms: i64, end_ms: i64| Segment {
+            id,
+            meeting_id: 1,
+            speaker_id: Some(speaker_id),
+            track: "loopback".into(),
+            start_ms,
+            end_ms,
+            text: String::new(),
+        };
+        let mut detail = synthetic_detail(1, 0);
+        detail.speakers = vec![
+            speaker(1, "me", "Me", None, false),
+            speaker(2, "S1", "Alice", Some(7), true),
+            speaker(3, "S2", "Speaker 2", None, false),
+            speaker(4, "S3", "Bob", Some(8), false),
+            speaker(5, "S4", "Speaker 4", None, false),
+            // Set aside on Review speakers.
+            Speaker {
+                review_dismissed: true,
+                ..speaker(6, "S5", "Speaker 5", None, false)
+            },
+        ];
+        detail.segments = vec![
+            line(10, 1, 0, 9_000),
+            line(11, 3, 9_000, 10_000),
+            line(12, 2, 10_000, 14_000),
+            line(13, 3, 14_000, 18_000),
+            line(14, 4, 18_000, 30_000),
+            // Too little speech to ask about.
+            line(15, 5, 30_000, 31_000),
+            line(16, 6, 31_000, 40_000),
+        ];
+        let pending = pending_speakers(&detail);
+        let summary: Vec<(i64, bool, (usize, i64), i64)> = pending
+            .iter()
+            .map(|p| (p.speaker_id, p.guess, p.first, p.longest.1))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![(3, false, (1, 11), 13), (2, true, (2, 12), 12)]
+        );
+        assert_eq!(pending[0].talk_ms, 5_000);
     }
 
     #[test]

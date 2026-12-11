@@ -32,6 +32,7 @@ use std::time::Instant;
 use toasts::Toasts;
 use views::meetings::MeetingsView;
 use views::people::PeopleView;
+use views::review::ReviewView;
 use views::search::SearchView;
 use views::settings::SettingsView;
 pub use views::settings::{SettingsPage, SettingsRoute};
@@ -46,6 +47,9 @@ pub enum View {
     #[default]
     Meetings,
     People,
+    /// Name unnamed speakers and check voice-matching guesses across every
+    /// meeting (reached from People, the Meetings filter, the palette).
+    Review,
     Stats,
     /// `from` is where Back returns to (Meetings when absent). Openers set
     /// it; the recording pill uses the current transcript's own `from`, so
@@ -63,7 +67,7 @@ pub enum View {
 }
 
 /// `WITNESS_DEBUG_START_VIEW` (debug builds only) for passive visual
-/// checks: `meetings`, `people`, `stats`, `settings`, `search:<query>` or
+/// checks: `meetings`, `people`, `review`, `stats`, `settings`, `search:<query>` or
 /// `transcript:<meeting id>` (opened from Meetings, so a wide window shows
 /// it split beside the list). Anything else (or unset) is Meetings.
 pub fn debug_start_view() -> View {
@@ -88,6 +92,7 @@ fn parse_start_view(spec: &str) -> Option<View> {
     match (kind.trim(), arg) {
         ("meetings", None) => Some(View::Meetings),
         ("people", None) => Some(View::People),
+        ("review", None) => Some(View::Review),
         ("stats", None) => Some(View::Stats),
         ("settings", None) => Some(View::Settings),
         ("search", Some(query)) => Some(View::Search {
@@ -117,6 +122,7 @@ impl View {
         match self {
             View::Meetings => "meetings".into(),
             View::People => "people".into(),
+            View::Review => "review".into(),
             View::Stats => "stats".into(),
             View::Transcript { meeting_id, .. } => format!("transcript-{meeting_id}"),
             View::Search { .. } => "search".into(),
@@ -323,6 +329,8 @@ pub struct ViewMemory {
     /// A person to open expanded when People next loads (the command
     /// palette's person rows); taken by `PeopleView`.
     pub expand_person: Option<i64>,
+    /// The Meetings list shows only meetings with speakers to review.
+    pub meetings_review_filter: bool,
     /// The Settings category shown last this session (and whether a narrow
     /// window had it open); Settings reopens there.
     pub settings_route: Option<SettingsRoute>,
@@ -614,6 +622,7 @@ impl<V> Screens<V> {
 pub enum ActiveView {
     Meetings(MeetingsView),
     People(PeopleView),
+    Review(ReviewView),
     Stats(StatsView),
     Transcript(TranscriptView),
     Search(SearchView),
@@ -626,6 +635,7 @@ impl ActiveView {
         match view {
             View::Meetings => ActiveView::Meetings(MeetingsView::new()),
             View::People => ActiveView::People(PeopleView::new()),
+            View::Review => ActiveView::Review(ReviewView::new()),
             View::Stats => ActiveView::Stats(StatsView::new()),
             View::Transcript {
                 meeting_id,
@@ -646,6 +656,7 @@ impl ActiveView {
         match self {
             ActiveView::Meetings(v) => v.show(ui, cx),
             ActiveView::People(v) => v.show(ui, cx),
+            ActiveView::Review(v) => v.show(ui, cx),
             ActiveView::Stats(v) => v.show(ui, cx),
             ActiveView::Transcript(v) => v.show(ui, cx),
             ActiveView::Search(v) => v.show(ui, cx),
@@ -660,6 +671,7 @@ impl ActiveView {
         match self {
             ActiveView::Meetings(v) => v.flush(cx),
             ActiveView::People(v) => v.flush(cx),
+            ActiveView::Review(v) => v.flush(cx),
             ActiveView::Stats(v) => v.flush(cx),
             ActiveView::Transcript(v) => v.flush(cx),
             ActiveView::Search(v) => v.flush(cx),
@@ -673,6 +685,7 @@ impl ActiveView {
         match self {
             ActiveView::Meetings(v) => v.on_leave(cx),
             ActiveView::People(v) => v.on_leave(cx),
+            ActiveView::Review(v) => v.on_leave(cx),
             ActiveView::Stats(v) => v.on_leave(cx),
             ActiveView::Transcript(v) => v.on_leave(cx),
             ActiveView::Search(v) => v.on_leave(cx),
@@ -689,6 +702,7 @@ mod tests {
     fn debug_start_view_grammar() {
         assert_eq!(parse_start_view("people"), Some(View::People));
         assert_eq!(parse_start_view("stats"), Some(View::Stats));
+        assert_eq!(parse_start_view("review"), Some(View::Review));
         assert_eq!(parse_start_view("settings"), Some(View::Settings));
         assert_eq!(parse_start_view("meetings"), Some(View::Meetings));
         assert_eq!(

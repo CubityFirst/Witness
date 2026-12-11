@@ -33,8 +33,9 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Layout, Rect, Response, Sense, Stroke, WidgetInfo,
     WidgetType,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
-use witness_core::db::{Meeting, PersonMeetingStat};
+use witness_core::db::{Meeting, PersonMeetingStat, ReviewCount};
 use witness_core::service::PersonInfo;
 use witness_core::CoreResult;
 
@@ -324,6 +325,8 @@ enum Action {
     GoMeetings,
     /// "Clear search" when the name filter matches no one.
     ClearSearch,
+    /// The review callout's button.
+    Review,
 }
 
 /// The name filter above People, where Meetings has its search box (the
@@ -359,6 +362,10 @@ pub struct PeopleView {
     /// `WITNESS_DEBUG_PEOPLE_SEARCH` has been applied.
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     debug_searched: bool,
+    /// Speakers still to review, summed over every meeting (the callout).
+    /// Loaded beside the stats; a failure only hides the callout.
+    review: ReviewCount,
+    review_load: Option<Task<CoreResult<HashMap<i64, ReviewCount>>>>,
 }
 
 impl Default for PeopleView {
@@ -382,6 +389,8 @@ impl PeopleView {
             reveal: false,
             debug_selected: false,
             debug_searched: false,
+            review: ReviewCount::default(),
+            review_load: None,
         }
     }
 
@@ -417,6 +426,7 @@ impl PeopleView {
                     };
                 }
                 Action::GoMeetings => cx.nav.go(View::Meetings),
+                Action::Review => cx.nav.go(View::Review),
                 Action::ClearSearch => {
                     cx.memory.people_search.clear();
                     cx.memory.people_search.request_focus = true;
@@ -456,6 +466,7 @@ impl PeopleView {
         let since = (trend_start(today) - Days::new(1))
             .format("%Y-%m-%d")
             .to_string();
+        self.review_load = Some(cx.tasks.spawn("review-counts", |c| c.review_counts()));
         self.load = Some(PeopleLoad {
             stats: cx.tasks.spawn("people-stats", |c| c.people_stats()),
             meetings: cx
@@ -495,6 +506,21 @@ impl PeopleView {
     }
 
     fn poll(&mut self, ui: &egui::Ui, cx: &mut UiCtx) {
+        if let Some(result) = self.review_load.as_mut().and_then(|t| t.poll_flat()) {
+            self.review_load = None;
+            match result {
+                Ok(counts) => {
+                    self.review =
+                        counts
+                            .values()
+                            .fold(ReviewCount::default(), |sum, c| ReviewCount {
+                                unnamed: sum.unnamed + c.unnamed,
+                                guessed: sum.guessed + c.guessed,
+                            });
+                }
+                Err(error) => log::warn!("could not count the speakers to review: {error}"),
+            }
+        }
         let Some(load) = self.load.as_mut() else {
             return;
         };
@@ -641,6 +667,9 @@ impl PeopleView {
         }
 
         ui.add_space(S4);
+        if self.review.total() > 0 && review_callout(ui, self.review) {
+            actions.push(Action::Review);
+        }
         trend_card(ui, &self.weeks);
         widgets::section_header(ui, "People");
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -709,6 +738,50 @@ fn forget(cx: &mut UiCtx, id: i64, name: String) {
 
 // ----------------------------------------------------------------------
 // Widgets
+
+/// "66 unnamed speakers · 114 voice guesses to check".
+fn review_summary(count: ReviewCount) -> String {
+    let mut parts = Vec::new();
+    match count.unnamed {
+        0 => {}
+        1 => parts.push("1 unnamed speaker".to_owned()),
+        n => parts.push(format!("{n} unnamed speakers")),
+    }
+    match count.guessed {
+        0 => {}
+        1 => parts.push("1 voice guess to check".to_owned()),
+        n => parts.push(format!("{n} voice guesses to check")),
+    }
+    parts.join(" · ")
+}
+
+/// The way to Review speakers, above the trend: what is waiting and a
+/// Review button. True when it was clicked.
+fn review_callout(ui: &mut egui::Ui, count: ReviewCount) -> bool {
+    let mut clicked = false;
+    widgets::group(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                clicked = widgets::btn_primary(ui, "Review").clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(icons::icon(ph::USER_SWITCH, 20.0).color(theme::ink(pal().accent)));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        widgets::elide(ui, "Who's who?", theme::semibold(14.0), pal().text);
+                        widgets::elide(
+                            ui,
+                            &review_summary(count),
+                            theme::regular(12.0),
+                            pal().text_muted,
+                        );
+                    });
+                });
+            });
+        });
+    });
+    widgets::gap(ui, S3);
+    clicked
+}
 
 /// The trend surface: the caption, then 12 bars of total meeting time per
 /// week over a faint baseline, with the range's ends labelled below.

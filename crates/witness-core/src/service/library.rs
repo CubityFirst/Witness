@@ -3,19 +3,26 @@
 
 use super::{
     assert_off_ui_thread, err, AppCore, CoreEvent, CoreResult, DeletedMeeting, MeetingDetail,
-    PersonInfo, SearchQuery,
+    PersonInfo, ReviewItem, SearchQuery,
 };
-use crate::db::{Meeting, PersonMeetingStat, SearchHit};
+use crate::db::{Meeting, PersonMeetingStat, ReviewCount, SearchHit};
 use crate::pipeline::Job;
 use crate::recorder;
 use crate::settings::Engine;
 use crate::state::AppState;
 use crate::stats::{StatsBuilder, StatsReport};
 use crate::transcript_export::ExportFormat;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Search results per page.
 const SEARCH_PAGE: i64 = 40;
+
+/// How far below the auto-match threshold an unnamed speaker's closest
+/// voice may be and still be offered as a hint (never below
+/// [`CLOSEST_FLOOR`]).
+const CLOSEST_MARGIN: f32 = 0.15;
+const CLOSEST_FLOOR: f32 = 0.35;
 
 /// Permanent removal: audio + WAVs + rows. Shared by the bin UI and the
 /// 30-day auto-purge.
@@ -271,6 +278,124 @@ impl AppCore {
             .map_err(err)?;
         self.rematch_speakers();
         Ok(())
+    }
+
+    /// Confirm voice-matching guesses (≈) as they are: each becomes an
+    /// explicit link and teaches its person's print (the review queue's
+    /// "Yes" and "Confirm all"). Returns how many changed. ⏳
+    pub fn confirm_speakers(&self, speaker_ids: &[i64]) -> CoreResult<usize> {
+        assert_off_ui_thread("confirm_speakers");
+        let changed = self
+            .state
+            .db
+            .confirm_auto_labels(speaker_ids)
+            .map_err(err)?;
+        if changed > 0 {
+            // The prints moved: other guesses may change with them.
+            self.rematch_speakers();
+            self.emit(CoreEvent::MeetingsChanged);
+        }
+        Ok(changed)
+    }
+
+    /// The user can't name these unnamed speakers: set them aside (they
+    /// leave the review counts), or bring them back (`dismissed` false). ⏳
+    pub fn set_speakers_dismissed(
+        &self,
+        speaker_ids: &[i64],
+        dismissed: bool,
+    ) -> CoreResult<usize> {
+        assert_off_ui_thread("set_speakers_dismissed");
+        let changed = self
+            .state
+            .db
+            .set_review_dismissed(speaker_ids, dismissed)
+            .map_err(err)?;
+        if changed > 0 {
+            self.emit(CoreEvent::MeetingsChanged);
+        }
+        Ok(changed)
+    }
+
+    /// A voice guess (≈) is wrong and the user doesn't know who it is:
+    /// the speaker goes back to "Speaker N", set aside, and is never
+    /// guessed as that person again (another person still may be). ⏳
+    pub fn reject_speaker_guess(&self, speaker_id: i64) -> CoreResult<()> {
+        assert_off_ui_thread("reject_speaker_guess");
+        if self
+            .state
+            .db
+            .reject_auto_label(speaker_id)
+            .map_err(err)?
+            .is_some()
+        {
+            self.rematch_speakers();
+            self.emit(CoreEvent::MeetingsChanged);
+        }
+        Ok(())
+    }
+
+    /// Every speaker still waiting for the user: unnamed speakers first,
+    /// then the ≈ guesses, then the ones set aside, each with its longest
+    /// lines to listen to. ⏳
+    pub fn speaker_review(&self) -> CoreResult<Vec<ReviewItem>> {
+        assert_off_ui_thread("speaker_review");
+        let db = &self.state.db;
+        let speakers = db.speakers_to_review().map_err(err)?;
+        let (audio_dir, threshold) = {
+            let s = self.state.settings.lock().unwrap();
+            (s.audio_dir(), s.speaker_match_threshold)
+        };
+        let floor = (threshold - CLOSEST_MARGIN).max(CLOSEST_FLOOR);
+        let people = db.list_people().map_err(err)?;
+        let rejections = db.speaker_rejections().map_err(err)?;
+        let mut audio: HashMap<i64, Option<PathBuf>> = HashMap::new();
+        let mut items = Vec::with_capacity(speakers.len());
+        for speaker in speakers {
+            let path = audio
+                .entry(speaker.meeting_id)
+                .or_insert_with(|| {
+                    let rel = db.get_meeting(speaker.meeting_id).ok()??.audio_path?;
+                    safe_archive_path(&audio_dir, &rel)
+                        .ok()
+                        .filter(|path| path.exists())
+                })
+                .clone();
+            let closest = if speaker.auto_labeled || people.is_empty() {
+                None
+            } else {
+                let print = db.get_embedding_only(speaker.speaker_id).map_err(err)?;
+                let rejected = rejections.get(&speaker.speaker_id);
+                let pool: Vec<crate::db::Person> = people
+                    .iter()
+                    .filter(|p| rejected.is_none_or(|r| !r.contains(&p.id)))
+                    .cloned()
+                    .collect();
+                print
+                    .and_then(|print| crate::speaker_id::best_match(&pool, &print, floor))
+                    .map(|(_, name, _)| name)
+            };
+            items.push(ReviewItem {
+                speaker,
+                audio: path,
+                closest,
+            });
+        }
+        Ok(items)
+    }
+
+    /// Meeting id → speakers still waiting for the user, for every live
+    /// meeting that has any (Meetings badges, the People callout). ⏳
+    pub fn review_counts(&self) -> CoreResult<HashMap<i64, ReviewCount>> {
+        assert_off_ui_thread("review_counts");
+        self.state.db.review_counts().map_err(err)
+    }
+
+    /// Live meetings with speakers still waiting for the user, newest first
+    /// (the Meetings list's "Needs review" filter; not paged). ⏳
+    pub fn meetings_needing_review(&self) -> CoreResult<Vec<Meeting>> {
+        assert_off_ui_thread("meetings_needing_review");
+        self.state.db.meetings_needing_review().map_err(err)
     }
 
     pub fn list_people(&self) -> CoreResult<Vec<PersonInfo>> {
