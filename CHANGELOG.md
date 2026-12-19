@@ -4,10 +4,27 @@ All notable changes to Witness are documented here. The project is pre-1.0;
 database and backup formats remain versioned, but user-visible behavior can
 still evolve quickly.
 
-## Unreleased
+## 0.3.3 — 2026-12-19
+
+### Upgrade note
+
+- The database moves to schema 7 on first launch (additive: one column on
+  speakers and meetings, plus a table of rejected voice guesses). Witness
+  0.3.2 and older cannot open the migrated database, and backups made by
+  0.3.3 cannot be restored into them.
 
 ### Added
 
+- Review speakers (People → Review, or Ctrl+K): each card plays a
+  speaker's longest lines and asks "Who is this?". Unnamed speakers come
+  first, then the ≈ voice guesses grouped per person with "Confirm all".
+  "Don't know" sets a speaker aside; rejecting a guess means that voice is
+  never guessed as that person again. Meetings gains a "Speakers to review"
+  filter and per-row counts, the transcript lists its speakers to review,
+  and People shows a "Who's who?" callout.
+- "Skip this meeting" on a review card takes a whole meeting (a webinar, a
+  recorded video, a call full of strangers) out of the review queue
+  everywhere, with Undo. Skipped meetings are listed with "Ask again".
 - A Stats page beside Meetings and People: who you meet most, how the
   talking splits between you and the others (share, pace, questions),
   filler words such as "like" and "um", a word cloud for each side, when
@@ -16,6 +33,43 @@ still evolve quickly.
 - The recording and bookmark hotkeys can be changed in Settings →
   Recording: click Change and press the new combination (it needs Ctrl or
   Alt). Reset goes back to the defaults.
+- Settings → General → Tray icon previews each icon set in its idle,
+  recording and transcribing states.
+
+### Changed
+
+- The window opens wide enough to show the meeting list and the transcript
+  side by side.
+- Settings rows say more precisely what each option does.
+- Diarization uses parakeet-rs 0.4.4's fixed end-of-recording flush
+  instead of Witness's workaround.
+
+### Fixed
+
+- Markdown exports no longer carry live images, links or HTML from a
+  meeting title or AI notes, so opening one in a Markdown viewer cannot
+  fetch remote content. Inline code in AI notes now exports as literal
+  text.
+- Startup recovery keeps the audio of an interrupted recording when it hits
+  a database error instead of deleting it.
+- Titles taken from Teams windows drop control and invisible formatting
+  characters, as AI titles already did.
+- `witness.log` no longer records meeting titles or the names of matched
+  people.
+- The uninstaller's checkbox now reads "Remove legacy app data and
+  installer settings", which is what it does; recordings and transcripts
+  were never removed by it.
+- Updated `rusqlite` (bundled SQLite 3.54.0, RUSTSEC-2026-0459), `url`
+  (RUSTSEC-2026-0592) and `serde_json` (RUSTSEC-2026-0649/0650/0659).
+
+## 0.3.2 — 2026-10-28
+
+### Added
+
+- Calls are also detected from running capture audio sessions, not only
+  the microphone consent store, which Windows can stop updating.
+- Settings → Transcription → "Notify when transcribed" turns off the
+  "transcript ready" notification. Failures are always shown.
 - People has a search box in the same place as the Meetings one. It
   filters people by name as you type, and the ↑/↓ selection skips anyone it
   hides. Ctrl+F and / focus it while People is open; Esc or × clear it.
@@ -30,7 +84,8 @@ still evolve quickly.
 - Updated `rustls` to 0.23.46 (RUSTSEC-2026-0346 to -0349) and `zip` to 9.0
   (RUSTSEC-2026-0367 to -0369). Witness never used the affected zip
   extraction path for the GPU libraries; the build tool's NSIS unpacking did,
-  on a hash-pinned download.
+  on a hash-pinned download. Also updated `rustls-webpki`/`webpki-roots`
+  (RUSTSEC-2026-0381 to -0383) and `tokio` (RUSTSEC-2026-0386).
 
 ### Changed
 
