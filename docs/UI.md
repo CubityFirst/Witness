@@ -144,8 +144,8 @@ input:
   (People's name filter), `WITNESS_DEBUG_REVIEW_FILTER=1` (Meetings shows
   only meetings with speakers to review); `WITNESS_DEBUG_START_VIEW=review`
   opens Review speakers, with `WITNESS_DEBUG_REVIEW=set-aside` (the
-  set-aside speakers shown) or `correct` (the first guess's "No, someone
-  else" open).
+  set-aside speakers shown), `skipped` (the skipped meetings shown) or
+  `correct` (the first guess's "No, someone else" open).
 - Settings: `WITNESS_DEBUG_SETTINGS_PAGE=<category>|index` (`general`,
   `recording`, `transcription`, `ai`, `voices`, `storage`, `about`; `index`
   = the narrow category list), `WITNESS_DEBUG_SETTINGS_SEARCH=<query>` (the

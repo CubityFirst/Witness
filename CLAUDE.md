@@ -112,7 +112,7 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
 
 - `meetings(id, started_at, ended_at, title, audio_path, duration_ms,
   status, engine, trigger, notes, deleted_at, title_source, ai_summary,
-  ai_summary_at, ai_summary_stale, transcript_rev)` — status:
+  ai_summary_at, ai_summary_stale, transcript_rev, review_skipped)` — status:
   recording→recorded→processing→transcribed|failed; `deleted_at` = recycle
   bin (purged after 30 days at startup); `notes` has its own FTS table.
   `title_source` (`db::TitleSource`): `auto` (the "Meeting <timestamp>" a
@@ -122,7 +122,9 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
   `replace_transcript`, cleared when notes are written),
   `transcript_rev` = bumped by every `replace_transcript`; notes are stored
   only if it still matches the revision they were written from. Both AI
-  writes also match `started_at` (ids are reused after a purge). v5→v6 is
+  writes also match `started_at` (ids are reused after a purge).
+  `review_skipped` = "Skip this meeting" on Review speakers (survives
+  retranscription). v5→v6 is
   additive: five `ADD COLUMN`s, and only exact `Meeting YYYY-MM-DD HH:MM`
   titles are backfilled to `auto` (a v5 db can't tell a Teams name from a
   rename, so those stay protected as `user`). Stock 0.2.x refuses a v6 db
@@ -138,8 +140,9 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
 - `speaker_rejections(speaker_id, person_id)` — "this voice is not that
   person" (rejecting a ≈ guess); re-matching and the closest-voice hint
   skip those people for that speaker. Both cascade with their rows, so
-  retranscription (new speaker rows) asks afresh. v6→v7 is additive (one
-  `ADD COLUMN` + the table); a 0.3.x ≤ 0.3.2 build refuses schema 7, so a
+  retranscription (new speaker rows) asks afresh. v6→v7 is additive (two
+  `ADD COLUMN`s + the table; `migrate` also adds `meetings.review_skipped`
+  to pre-release v7 dev databases); a 0.3.x ≤ 0.3.2 build refuses schema 7, so a
   rollback to one needs the RELEASE_CHECKLIST treatment.
 - `people(id, name UNIQUE, embedding, sample_seconds, created_at)` —
   enrolled voice prints, L2-normalized f32 LE blobs.
@@ -199,7 +202,12 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
   aside"); on a guess it also records a rejection (`reject_auto_label`:
   back to "Speaker N", set aside, never guessed as that person again —
   `set_auto_match` refuses it too). A later guess about a set-aside voice
-  is new information, so it asks again.
+  is new information, so it asks again. A whole meeting (webinar, video,
+  a call of strangers) is taken out with "Skip this meeting" on any of its
+  cards (`meetings.review_skipped`, part of both rules, so it leaves every
+  surface, set-aside list included; Undo toast; "Ask again" under
+  "Skipped meetings"). Speaker rows are untouched, so unskipping restores
+  exactly the previous state.
 - **Recycle bin over hard delete**: delete = `deleted_at` timestamp
   (excluded from list/search/stats/recovery), restore/purge in the bin UI,
   30-day auto-purge. Shift-click skips confirmations (in-app modal,

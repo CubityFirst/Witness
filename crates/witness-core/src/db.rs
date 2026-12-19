@@ -38,6 +38,9 @@ pub struct Meeting {
     /// Bumped by every `replace_transcript`: an AI summary is written only
     /// if the transcript it was made from is still the current one.
     pub transcript_rev: i64,
+    /// The user skipped this meeting on Review speakers ("Skip meeting"):
+    /// none of its speakers count as needing review.
+    pub review_skipped: bool,
 }
 
 /// An automatic title change, applied only while the meeting still is what
@@ -271,11 +274,12 @@ pub const REVIEW_MIN_TALK_MS: i64 = 2_000;
 pub const REVIEW_CLIPS: i64 = 3;
 
 /// Speakers the review queue lists, over `speakers sp JOIN meetings m`: a
-/// remote speaker in a live meeting that was either never named (still
-/// "Speaker N", no person) or named only by voice matching (≈). Includes
-/// the unnamed ones the user set aside ("Don't know"), which the queue
-/// shows apart. The talk minimum is applied by the callers.
-const ASKABLE: &str = "m.deleted_at IS NULL AND sp.label != 'me'
+/// remote speaker in a live meeting the user didn't skip, that was either
+/// never named (still "Speaker N", no person) or named only by voice
+/// matching (≈). Includes the unnamed ones the user set aside ("Don't
+/// know"), which the queue shows apart. The talk minimum is applied by the
+/// callers.
+const ASKABLE: &str = "m.deleted_at IS NULL AND m.review_skipped = 0 AND sp.label != 'me'
      AND (sp.auto_labeled = 1
           OR (sp.person_id IS NULL
               AND sp.display_name = CASE WHEN substr(sp.label, 1, 1) = 'S'
@@ -285,7 +289,7 @@ const ASKABLE: &str = "m.deleted_at IS NULL AND sp.label != 'me'
 /// The "still needs the user" rule: [`ASKABLE`] minus the unnamed speakers
 /// set aside. (A guess made later about a set-aside voice is new, so it
 /// asks again.)
-const NEEDS_REVIEW: &str = "m.deleted_at IS NULL AND sp.label != 'me'
+const NEEDS_REVIEW: &str = "m.deleted_at IS NULL AND m.review_skipped = 0 AND sp.label != 'me'
      AND (sp.auto_labeled = 1
           OR (sp.person_id IS NULL AND sp.review_dismissed = 0
               AND sp.display_name = CASE WHEN substr(sp.label, 1, 1) = 'S'
@@ -585,11 +589,14 @@ impl Db {
             // unnamed speaker is. `speaker_rejections`: "not this person"
             // for a voice guess, so re-matching never guesses them again
             // for that speaker. Both go with the speaker row, so a
-            // retranscription asks afresh.
+            // retranscription asks afresh. `review_skipped`: a whole
+            // meeting the user doesn't want to be asked about (a webinar, a
+            // video); it outlives retranscription.
             conn.execute_batch(
                 r#"
                 BEGIN;
                 ALTER TABLE speakers ADD COLUMN review_dismissed INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE meetings ADD COLUMN review_skipped INTEGER NOT NULL DEFAULT 0;
                 CREATE TABLE speaker_rejections (
                   speaker_id INTEGER NOT NULL REFERENCES speakers(id) ON DELETE CASCADE,
                   person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
@@ -609,6 +616,16 @@ impl Db {
         if !has_rev {
             conn.execute_batch(
                 "ALTER TABLE meetings ADD COLUMN transcript_rev INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        // Likewise pre-release v7 databases (dev builds before
+        // `review_skipped` joined the v7 step).
+        let has_skipped: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('meetings') WHERE name = 'review_skipped'")?
+            .exists([])?;
+        if !has_skipped {
+            conn.execute_batch(
+                "ALTER TABLE meetings ADD COLUMN review_skipped INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
         Ok(())
@@ -892,15 +909,17 @@ impl Db {
             ai_summary_at: row.get(12)?,
             ai_summary_stale: row.get::<_, i64>(13)? != 0,
             transcript_rev: row.get(14)?,
+            review_skipped: row.get::<_, i64>(15)? != 0,
         })
     }
 
     /// `MEETING_COLS` count: the next column index after them.
-    const MEETING_COL_COUNT: usize = 15;
+    const MEETING_COL_COUNT: usize = 16;
 
     const MEETING_COLS: &'static str =
         "id, started_at, ended_at, title, audio_path, duration_ms, status, engine, trigger, notes,
-         title_source, ai_summary, ai_summary_at, ai_summary_stale, transcript_rev";
+         title_source, ai_summary, ai_summary_at, ai_summary_stale, transcript_rev,
+         review_skipped";
 
     pub fn list_meetings(&self, offset: i64, limit: i64) -> Result<Vec<Meeting>> {
         let conn = self.conn.lock().unwrap();
@@ -1502,6 +1521,31 @@ impl Db {
         ))?;
         let rows = stmt
             .query_map(params![REVIEW_MIN_TALK_MS], Self::row_to_meeting)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Skip a whole meeting on Review speakers, or bring it back
+    /// (`skipped` false). Returns whether it changed.
+    pub fn set_review_skipped(&self, meeting_id: i64, skipped: bool) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE meetings SET review_skipped = ?2 WHERE id = ?1 AND review_skipped != ?2",
+            params![meeting_id, skipped as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Live meetings the user skipped on Review speakers, newest first.
+    pub fn review_skipped_meetings(&self) -> Result<Vec<Meeting>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM meetings WHERE deleted_at IS NULL AND review_skipped = 1
+             ORDER BY started_at DESC",
+            Self::MEETING_COLS
+        ))?;
+        let rows = stmt
+            .query_map([], Self::row_to_meeting)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -2219,6 +2263,7 @@ mod tests {
                 "DROP TABLE pipeline_jobs;
                  DROP TABLE speaker_rejections;
                  ALTER TABLE speakers DROP COLUMN review_dismissed;
+                 ALTER TABLE meetings DROP COLUMN review_skipped;
                  ALTER TABLE meetings DROP COLUMN title_source;
                  ALTER TABLE meetings DROP COLUMN ai_summary;
                  ALTER TABLE meetings DROP COLUMN ai_summary_at;
@@ -2251,6 +2296,7 @@ mod tests {
             .execute_batch(
                 "DROP TABLE speaker_rejections;
                  ALTER TABLE speakers DROP COLUMN review_dismissed;
+                 ALTER TABLE meetings DROP COLUMN review_skipped;
                  ALTER TABLE meetings DROP COLUMN title_source;
                  ALTER TABLE meetings DROP COLUMN ai_summary;
                  ALTER TABLE meetings DROP COLUMN ai_summary_at;
@@ -2325,6 +2371,7 @@ mod tests {
             .execute_batch(
                 "DROP TABLE speaker_rejections;
                  ALTER TABLE speakers DROP COLUMN review_dismissed;
+                 ALTER TABLE meetings DROP COLUMN review_skipped;
                  PRAGMA user_version = 6;
                  INSERT INTO meetings (started_at, title, status, trigger)
                    VALUES ('2026-08-01T12:00:00Z', 'Old', 'transcribed', 'auto');
@@ -2396,6 +2443,76 @@ mod tests {
         db.set_review_dismissed(&[speaker], true).unwrap();
         db.rename_speaker(speaker, "Speaker 1", false).unwrap();
         assert!(!db.get_speakers(meeting).unwrap()[0].review_dismissed);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skipped_meetings_leave_the_queue_until_brought_back() {
+        let (db, dir) = test_db("review-skip");
+        let (meeting, unnamed) = add_remote_speaker(
+            &db,
+            "Webinar",
+            "S1",
+            "Speaker 1",
+            vec![1.0, 0.0],
+            5.0,
+            None,
+            false,
+        );
+        let (other, kept) = add_remote_speaker(
+            &db,
+            "Sync",
+            "S1",
+            "Speaker 1",
+            vec![0.0, 1.0],
+            5.0,
+            None,
+            false,
+        );
+        for (m, sp) in [(meeting, unnamed), (other, kept)] {
+            db.conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO segments (meeting_id, speaker_id, track, start_ms, end_ms, text)
+                     VALUES (?1, ?2, 'loopback', 0, 5000, 'hi')",
+                    params![m, sp],
+                )
+                .unwrap();
+        }
+        assert_eq!(db.speakers_to_review().unwrap().len(), 2);
+
+        assert!(db.set_review_skipped(meeting, true).unwrap());
+        assert!(!db.set_review_skipped(meeting, true).unwrap());
+        assert!(db.get_meeting(meeting).unwrap().unwrap().review_skipped);
+        // Gone everywhere the review rule counts, set-aside list included.
+        let queue = db.speakers_to_review().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].meeting_id, other);
+        assert!(!db.review_counts().unwrap().contains_key(&meeting));
+        let needing: Vec<i64> = db
+            .meetings_needing_review()
+            .unwrap()
+            .iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(needing, vec![other]);
+        let skipped = db.review_skipped_meetings().unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].id, meeting);
+        // The speakers themselves are untouched.
+        assert!(!db.get_speakers(meeting).unwrap()[0].review_dismissed);
+
+        // A binned meeting isn't listed as skipped.
+        db.soft_delete_meeting(meeting).unwrap();
+        assert!(db.review_skipped_meetings().unwrap().is_empty());
+        db.restore_meeting(meeting).unwrap();
+
+        // Brought back.
+        assert!(db.set_review_skipped(meeting, false).unwrap());
+        assert_eq!(db.speakers_to_review().unwrap().len(), 2);
+        assert!(db.review_skipped_meetings().unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

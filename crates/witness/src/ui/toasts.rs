@@ -53,6 +53,8 @@ impl NoticeKind {
 pub enum ToastAction {
     /// "Undo" on "Meeting moved to the recycle bin".
     RestoreMeeting(i64),
+    /// "Undo" on "Meeting skipped" (Review speakers).
+    UnskipMeeting(i64),
 }
 
 /// A notice to show, as produced by ops (`OpDone::Notice`) and effects.

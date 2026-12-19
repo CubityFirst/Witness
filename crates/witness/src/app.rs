@@ -1025,6 +1025,18 @@ impl WitnessApp {
                         refresh: true,
                     });
             }
+            ToastAction::UnskipMeeting(id) => {
+                self.tasks
+                    .spawn_op("unskip-meeting-review", move |c| OpDone::Notice {
+                        notice: match c.set_meeting_review_skipped(id, false) {
+                            Ok(()) => None,
+                            Err(error) => {
+                                Some(Notice::error("Could not update the meeting", error))
+                            }
+                        },
+                        refresh: true,
+                    });
+            }
         }
     }
 }
