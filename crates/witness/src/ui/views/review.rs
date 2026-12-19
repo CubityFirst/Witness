@@ -740,10 +740,15 @@ impl ReviewView {
         let guesses: usize = groups.iter().map(|g| g.2.len()).sum();
 
         if shown.is_empty() {
-            let (title, body) = if set_aside.is_empty() {
+            let (title, body) = if set_aside.is_empty() && self.skipped.is_empty() {
                 (
                     "Every speaker has a name",
                     "No unnamed speakers or unconfirmed voice guesses left. New ones show up here after each transcription.".to_owned(),
+                )
+            } else if set_aside.is_empty() {
+                (
+                    "Nothing left to review",
+                    "Speakers in meetings you skipped aren't asked about.".to_owned(),
                 )
             } else {
                 (
