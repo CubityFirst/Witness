@@ -11,6 +11,10 @@
 //! else" opens a name field — or "Don't know", which rejects the guess for
 //! good (`speaker_rejections`) and sets the speaker aside. The set-aside
 //! speakers wait at the bottom behind "Show set aside", with "Ask again".
+//! A card's "Skip this meeting" takes a whole meeting out of the queue — a
+//! webinar, a video, a call full of strangers — so none of its speakers are
+//! asked about anywhere (stored: `meetings.review_skipped`); the skipped
+//! meetings wait behind "Show skipped meetings", with "Ask again".
 //! Every answer goes through `Tasks::spawn_op` and its card hides at once;
 //! the list reloads on every `refresh_tick`, which the op and the
 //! retroactive re-match bump.
@@ -23,7 +27,7 @@ use crate::bridge::{OpDone, Task};
 use crate::ui::format::{fmt_date, fmt_duration, fmt_ts};
 use crate::ui::icons::ph;
 use crate::ui::theme::{self, pal, S1, S2, S3, S4};
-use crate::ui::toasts::Notice;
+use crate::ui::toasts::{Notice, ToastAction};
 use crate::ui::views::meetings::{empty_hero, skeleton_due};
 use crate::ui::widgets::{self, KeyScroll};
 use crate::ui::{UiCtx, View};
@@ -31,7 +35,7 @@ use eframe::egui::{self, Align, Color32, Key, Layout, Sense, Stroke, WidgetInfo,
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use witness_core::db::SpeakerClip;
+use witness_core::db::{Meeting, SpeakerClip};
 use witness_core::service::{PersonInfo, ReviewItem};
 use witness_core::CoreResult;
 
@@ -260,6 +264,11 @@ enum Action {
     /// A set-aside speaker: back into "Who is this?".
     AskAgain(i64),
     ToggleSetAside,
+    /// Every speaker in this meeting: not asked about.
+    SkipMeeting(i64),
+    /// A skipped meeting: back into the queue.
+    UnskipMeeting(i64),
+    ToggleSkipped,
     MoreUnnamed,
     MoreGroups,
     ToggleGroup(i64),
@@ -268,14 +277,18 @@ enum Action {
 struct ReviewLoad {
     items: Task<CoreResult<Vec<ReviewItem>>>,
     people: Task<CoreResult<Vec<PersonInfo>>>,
+    skipped: Task<CoreResult<Vec<Meeting>>>,
     got_items: Option<CoreResult<Vec<ReviewItem>>>,
     got_people: Option<CoreResult<Vec<PersonInfo>>>,
+    got_skipped: Option<CoreResult<Vec<Meeting>>>,
     started: Instant,
 }
 
 pub struct ReviewView {
     items: Vec<ReviewItem>,
     people: Vec<PersonInfo>,
+    /// Meetings skipped as a whole, newest first.
+    skipped: Vec<Meeting>,
     load: Option<ReviewLoad>,
     load_error: Option<String>,
     /// Loaded at least once (the skeleton shows only before that).
@@ -284,6 +297,9 @@ pub struct ReviewView {
     /// Answered this visit: hidden at once, before the reload drops them.
     /// Speaker id → when it was answered.
     answered: HashMap<i64, Instant>,
+    /// Meetings skipped or brought back this visit, hidden at once the
+    /// same way. Meeting id → when.
+    meetings_answered: HashMap<i64, Instant>,
     /// Name fields by speaker id.
     names: HashMap<i64, String>,
     /// Guesses switched to "No, someone else" (they show a name field).
@@ -300,6 +316,8 @@ pub struct ReviewView {
     confirm_for: Option<(String, Vec<i64>)>,
     /// The set-aside speakers are shown.
     show_set_aside: bool,
+    /// The skipped meetings are shown.
+    show_skipped: bool,
 }
 
 impl Default for ReviewView {
@@ -313,11 +331,13 @@ impl ReviewView {
         ReviewView {
             items: Vec::new(),
             people: Vec::new(),
+            skipped: Vec::new(),
             load: None,
             load_error: None,
             loaded: false,
             seen_tick: None,
             answered: HashMap::new(),
+            meetings_answered: HashMap::new(),
             names: HashMap::new(),
             correcting: HashSet::new(),
             unnamed_shown: UNNAMED_PAGE,
@@ -327,6 +347,7 @@ impl ReviewView {
             used_player: false,
             confirm_for: None,
             show_set_aside: false,
+            show_skipped: false,
         }
     }
 
@@ -368,8 +389,12 @@ impl ReviewView {
         self.load = Some(ReviewLoad {
             items: cx.tasks.spawn("speaker-review", |c| c.speaker_review()),
             people: cx.tasks.spawn("list-people", |c| c.list_people()),
+            skipped: cx
+                .tasks
+                .spawn("review-skipped", |c| c.review_skipped_meetings()),
             got_items: None,
             got_people: None,
+            got_skipped: None,
             started: Instant::now(),
         });
     }
@@ -384,15 +409,19 @@ impl ReviewView {
         if load.got_people.is_none() {
             load.got_people = load.people.poll_flat();
         }
-        if load.got_items.is_none() || load.got_people.is_none() {
+        if load.got_skipped.is_none() {
+            load.got_skipped = load.skipped.poll_flat();
+        }
+        if load.got_items.is_none() || load.got_people.is_none() || load.got_skipped.is_none() {
             return;
         }
         let load = self.load.take().expect("load in flight");
         match (
             load.got_items.expect("items"),
             load.got_people.expect("people"),
+            load.got_skipped.expect("skipped"),
         ) {
-            (Ok(items), Ok(people)) => {
+            (Ok(items), Ok(people), Ok(skipped)) => {
                 cx.fonts.note_texts(
                     ui.ctx(),
                     items.iter().flat_map(|i| {
@@ -406,22 +435,26 @@ impl ReviewView {
                 );
                 cx.fonts
                     .note_texts(ui.ctx(), people.iter().map(|p| p.name.as_str()));
+                cx.fonts
+                    .note_texts(ui.ctx(), skipped.iter().map(|m| m.title.as_str()));
                 // The load answers for everything saved before it started:
                 // a saved card is gone from it, a failed one shows again.
                 // Answers given since may still be in flight: kept hidden.
                 self.answered.retain(|_, at| *at > load.started);
+                self.meetings_answered.retain(|_, at| *at > load.started);
                 let listed: HashSet<i64> = items.iter().map(|i| i.speaker.speaker_id).collect();
                 self.names.retain(|id, _| listed.contains(id));
                 self.correcting.retain(|id| listed.contains(id));
                 self.items = items;
                 self.people = people;
+                self.skipped = skipped;
                 self.load_error = None;
                 if !self.loaded {
                     self.debug_state();
                 }
                 self.loaded = true;
             }
-            (Err(error), _) | (_, Err(error)) => {
+            (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
                 cx.toasts
                     .error("Could not load the speakers to review", &error);
                 self.load_error = Some(error);
@@ -430,10 +463,12 @@ impl ReviewView {
     }
 
     /// Debug builds only: `WITNESS_DEBUG_REVIEW=set-aside` opens the
-    /// set-aside speakers, `correct` the first guess's "No, someone else".
+    /// set-aside speakers, `skipped` the skipped meetings, `correct` the
+    /// first guess's "No, someone else".
     fn debug_state(&mut self) {
         match crate::ui::views::meetings::debug_value("WITNESS_DEBUG_REVIEW").as_deref() {
             Some("set-aside") => self.show_set_aside = true,
+            Some("skipped") => self.show_skipped = true,
             Some("correct") => {
                 if let Some(guess) = self.items.iter().find(|i| i.speaker.auto_labeled) {
                     self.correcting.insert(guess.speaker.speaker_id);
@@ -542,6 +577,9 @@ impl ReviewView {
                 });
             }
             Action::ToggleSetAside => self.show_set_aside = !self.show_set_aside,
+            Action::SkipMeeting(meeting_id) => self.skip_meeting(cx, meeting_id, true),
+            Action::UnskipMeeting(meeting_id) => self.skip_meeting(cx, meeting_id, false),
+            Action::ToggleSkipped => self.show_skipped = !self.show_skipped,
             Action::MoreUnnamed => self.unnamed_shown += UNNAMED_PAGE,
             Action::MoreGroups => self.groups_shown += GROUP_PAGE,
             Action::ToggleGroup(person) => {
@@ -584,6 +622,35 @@ impl ReviewView {
                 .set_speakers_dismissed(&[id], dismissed)
                 .err()
                 .map(|error| Notice::error("Could not update the speaker", error));
+            OpDone::Notice {
+                notice,
+                refresh: true,
+            }
+        });
+    }
+
+    /// "Skip this meeting" (`skipped`) or a skipped meeting's "Ask again".
+    /// Skipping says so with an Undo, since it hides several cards at once.
+    fn skip_meeting(&mut self, cx: &mut UiCtx, meeting_id: i64, skipped: bool) {
+        let speakers: Vec<i64> = self
+            .items
+            .iter()
+            .filter(|i| i.speaker.meeting_id == meeting_id)
+            .map(|i| i.speaker.speaker_id)
+            .collect();
+        for id in speakers {
+            self.stop_if_from(cx, id);
+        }
+        self.meetings_answered.insert(meeting_id, Instant::now());
+        cx.tasks.spawn_op("skip-meeting-review", move |c| {
+            let notice = match c.set_meeting_review_skipped(meeting_id, skipped) {
+                Ok(()) if skipped => Some(
+                    Notice::success("Meeting skipped: its speakers won't be asked about")
+                        .with_action("Undo", ToastAction::UnskipMeeting(meeting_id)),
+                ),
+                Ok(()) => None,
+                Err(error) => Some(Notice::error("Could not update the meeting", error)),
+            };
             OpDone::Notice {
                 notice,
                 refresh: true,
@@ -649,7 +716,10 @@ impl ReviewView {
     fn draw_items(&mut self, ui: &mut egui::Ui, items: &[ReviewItem], actions: &mut Vec<Action>) {
         let open: Vec<&ReviewItem> = items
             .iter()
-            .filter(|i| !self.answered.contains_key(&i.speaker.speaker_id))
+            .filter(|i| {
+                !self.answered.contains_key(&i.speaker.speaker_id)
+                    && !self.meetings_answered.contains_key(&i.speaker.meeting_id)
+            })
             .collect();
         let set_aside: Vec<&ReviewItem> = open
             .iter()
@@ -698,6 +768,7 @@ impl ReviewView {
             if self.show_set_aside {
                 self.set_aside_section(ui, &set_aside, actions);
             }
+            self.skipped_footer(ui, actions);
             return;
         }
 
@@ -774,7 +845,92 @@ impl ReviewView {
                 }
             }
         }
+        self.skipped_footer(ui, actions);
         ui.add_space(S4);
+    }
+
+    /// "Show N skipped meetings", or the skipped meetings with "Ask again".
+    fn skipped_footer(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let skipped: Vec<&Meeting> = self
+            .skipped
+            .iter()
+            .filter(|m| !self.meetings_answered.contains_key(&m.id))
+            .collect();
+        if skipped.is_empty() {
+            return;
+        }
+        if !self.show_skipped {
+            ui.add_space(S2);
+            let label = count(skipped.len(), "skipped meeting", "skipped meetings");
+            if widgets::btn_ghost(ui, format!("Show {label}"))
+                .on_hover_text("Meetings whose speakers you chose not to be asked about")
+                .clicked()
+            {
+                actions.push(Action::ToggleSkipped);
+            }
+            return;
+        }
+        widgets::section_header(ui, "Skipped meetings");
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(
+                    "Nobody in these meetings is asked about, here or in the transcript. Their speakers keep their names, and you can still name them in the transcript.",
+                )
+                .font(theme::regular(12.0))
+                .color(pal().text_faint),
+            )
+            .wrap(),
+        );
+        ui.spacing_mut().item_spacing.y = S2;
+        widgets::group(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = S2;
+            for meeting in skipped {
+                ui.push_id(("review-skipped", meeting.id), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::btn_ghost(ui, "Ask again")
+                                .on_hover_text("Ask about this meeting's speakers again")
+                                .clicked()
+                            {
+                                actions.push(Action::UnskipMeeting(meeting.id));
+                            }
+                            let open = widgets::icon_btn(
+                                ui,
+                                ph::ARROW_SQUARE_OUT,
+                                16.0,
+                                "Open transcript",
+                            );
+                            if open.clicked() {
+                                actions.push(Action::Open {
+                                    meeting_id: meeting.id,
+                                    segment_id: None,
+                                });
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                    widgets::elide(
+                                        ui,
+                                        &meeting.title,
+                                        theme::semibold(13.5),
+                                        pal().text,
+                                    );
+                                    widgets::elide(
+                                        ui,
+                                        &fmt_date(&meeting.started_at),
+                                        theme::regular(12.0),
+                                        pal().text_muted,
+                                    );
+                                });
+                            });
+                        });
+                    });
+                });
+            }
+        });
+        if widgets::btn_ghost(ui, "Hide skipped meetings").clicked() {
+            actions.push(Action::ToggleSkipped);
+        }
     }
 
     /// The speakers the user didn't know: name them now, or "Ask again".
@@ -886,6 +1042,15 @@ impl ReviewView {
                                 meeting_id: speaker.meeting_id,
                                 segment_id: speaker.clips.first().map(|c| c.segment_id),
                             });
+                        }
+                        let skip = widgets::icon_btn(
+                            ui,
+                            ph::EYE_SLASH,
+                            16.0,
+                            "Skip this meeting: don't ask about any of its speakers",
+                        );
+                        if skip.clicked() {
+                            actions.push(Action::SkipMeeting(speaker.meeting_id));
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let name = if speaker.auto_labeled {

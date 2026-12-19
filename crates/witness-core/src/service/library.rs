@@ -391,6 +391,27 @@ impl AppCore {
         self.state.db.review_counts().map_err(err)
     }
 
+    /// Skip a whole meeting on Review speakers (none of its speakers are
+    /// asked about anywhere), or bring it back (`skipped` false). ⏳
+    pub fn set_meeting_review_skipped(&self, meeting_id: i64, skipped: bool) -> CoreResult<()> {
+        assert_off_ui_thread("set_meeting_review_skipped");
+        if self
+            .state
+            .db
+            .set_review_skipped(meeting_id, skipped)
+            .map_err(err)?
+        {
+            self.emit(CoreEvent::MeetingsChanged);
+        }
+        Ok(())
+    }
+
+    /// Live meetings skipped on Review speakers, newest first. ⏳
+    pub fn review_skipped_meetings(&self) -> CoreResult<Vec<Meeting>> {
+        assert_off_ui_thread("review_skipped_meetings");
+        self.state.db.review_skipped_meetings().map_err(err)
+    }
+
     /// Live meetings with speakers still waiting for the user, newest first
     /// (the Meetings list's "Needs review" filter; not paged). ⏳
     pub fn meetings_needing_review(&self) -> CoreResult<Vec<Meeting>> {

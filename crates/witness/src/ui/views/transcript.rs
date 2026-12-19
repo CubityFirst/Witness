@@ -331,6 +331,10 @@ struct PendingSpeaker {
 /// then the guesses, each by label.
 fn pending_speakers(detail: &MeetingDetail) -> Vec<PendingSpeaker> {
     let mut pending: Vec<PendingSpeaker> = Vec::new();
+    // Skipped on Review speakers ("Skip meeting"): nobody is asked about.
+    if detail.meeting.review_skipped {
+        return pending;
+    }
     for speaker in &detail.speakers {
         let default_name = speaker
             .label
@@ -5434,6 +5438,10 @@ mod tests {
             vec![(3, false, (1, 11), 13), (2, true, (2, 12), 12)]
         );
         assert_eq!(pending[0].talk_ms, 5_000);
+
+        // A meeting skipped on Review speakers asks about nobody.
+        detail.meeting.review_skipped = true;
+        assert!(pending_speakers(&detail).is_empty());
     }
 
     #[test]
