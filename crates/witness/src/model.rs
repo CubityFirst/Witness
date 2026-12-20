@@ -375,8 +375,8 @@ impl UpdateFlow {
     }
 
     /// The prereleases switch changed: forget what the old channel offered
-    /// (an install already under way finishes) and check again from
-    /// [`UpdateFlow::settings_saved`].
+    /// and check again from [`UpdateFlow::settings_saved`]. Settings keeps
+    /// the switch disabled while an install runs.
     pub fn channel_changed(&mut self) {
         if matches!(self.phase, UpdatePhase::Available(_) | UpdatePhase::Current) {
             self.phase = UpdatePhase::Idle;
@@ -852,14 +852,6 @@ mod tests {
         assert!(notices.is_empty());
         assert_eq!(flow.phase, UpdatePhase::Idle);
         assert!(flow.take_recheck());
-
-        // An install under way is left alone.
-        let mut flow = UpdateFlow::default();
-        flow.on_op(&OpDone::UpdateChecked(Ok(Some(info("0.3.2")))));
-        assert!(flow.begin_install());
-        flow.channel_changed();
-        assert_eq!(flow.phase, UpdatePhase::Installing(info("0.3.2")));
-        assert!(!flow.take_recheck());
     }
 
     #[test]

@@ -40,6 +40,9 @@ impl UpdatesSection {
         let notes = release_notes(&flow.phase).map(str::to_owned);
         let prerelease = prerelease_note(&flow.phase);
         let fraction = install_fraction(flow);
+        // The release being installed came from the current channel; a switch
+        // now could leave its re-check waiting behind a failed install.
+        let installing = matches!(flow.phase, UpdatePhase::Installing(_));
         let mut check = cx.settings.current().check_for_updates;
         let mut prereleases = cx.settings.current().update_prereleases;
 
@@ -92,7 +95,7 @@ impl UpdatesSection {
             widgets::group_divider(ui);
             let prereleases_changed = toggle(
                 ui,
-                true,
+                !installing,
                 &mut prereleases,
                 "Include prereleases",
                 "Also offers test builds before they become a full release. They may have more bugs.",
