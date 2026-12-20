@@ -116,6 +116,12 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub check_for_updates: bool,
 
+    /// Also offer GitHub prereleases (test builds published before they are
+    /// promoted), not only the latest full release. Off by default; the
+    /// check then also asks GitHub's API for the release list.
+    #[serde(default)]
+    pub update_prereleases: bool,
+
     /// The opt-in AI assistant (meeting titles and notes through an
     /// OpenAI-compatible service). Off by default; the API key is never
     /// stored here (Windows Credential Manager, `credentials.rs`). Kept
@@ -217,6 +223,7 @@ impl Default for Settings {
             caption_overlay: true,
             notify_transcribed: true,
             check_for_updates: true,
+            update_prereleases: false,
             speaker_match_threshold: 0.6,
             watch_patterns: default_patterns(),
             junk_phrases: crate::asr::default_junk_phrases(),

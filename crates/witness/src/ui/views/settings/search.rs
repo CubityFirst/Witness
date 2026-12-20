@@ -342,6 +342,13 @@ pub(super) const INDEX: &[Entry] = &[
     ),
     entry(
         P::About,
+        Row("Include prereleases"),
+        "Include prereleases",
+        "Also offers test builds before they become a full release.",
+        "prerelease beta preview test early release candidate channel update",
+    ),
+    entry(
+        P::About,
         Section("Privacy"),
         "Privacy",
         "What stays on this computer and what uses the network.",

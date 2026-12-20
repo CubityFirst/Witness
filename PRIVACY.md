@@ -10,7 +10,9 @@ on the AI assistant.
 Witness only connects to the internet for these:
 
 - **Updates** — checks GitHub Releases for a signed update (on by default;
-  switch off under Settings > About). Installing one is always your click.
+  switch off under Settings > About). With **Include prereleases** on, the
+  check also reads the release list from GitHub's API (`api.github.com`).
+  Installing one is always your click.
 - **Speech models** — downloaded from Hugging Face when you click
   **Download** or **Repair** under Settings > Storage.
 - **GPU libraries** (optional) — NVIDIA's CUDA/cuDNN files from PyPI

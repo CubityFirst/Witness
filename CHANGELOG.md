@@ -4,6 +4,16 @@ All notable changes to Witness are documented here. The project is pre-1.0;
 database and backup formats remain versioned, but user-visible behavior can
 still evolve quickly.
 
+## Unreleased
+
+### Added
+
+- Settings → About → Updates → "Include prereleases" also offers test
+  builds before they become a full release, so they install from inside the
+  app. Off by default. Prereleases are signed with the same key and checked
+  the same way as full releases; with the switch on, the update check also
+  reads the release list from GitHub's API.
+
 ## 0.3.3 — 2026-12-19
 
 ### Upgrade note
