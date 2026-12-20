@@ -115,7 +115,8 @@ honours `/P /UPDATE /R /ARGS /S /NS`, the per-user install location
       release): tag pushes publish a GitHub **prerelease** while the
       repository variable `RELEASE_PRERELEASE` is not `false`; manual runs use
       the `prerelease` input. `releases/latest` ignores prereleases, so
-      installed copies do not see it. Dogfood it on real meetings for at
+      installed copies do not see it, except those with Settings → About →
+      "Include prereleases" on (0.3.4 and later), which are offered it at once. Dogfood it on real meetings for at
       least a few days, then promote with
       `gh release edit vX.Y.Z --prerelease=false --latest`. Never publish a
       draft.

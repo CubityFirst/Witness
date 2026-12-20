@@ -324,6 +324,9 @@ pub struct UpdateFlow {
     pub phase: UpdatePhase,
     /// Download progress while Installing.
     pub progress: Option<UpdateProgress>,
+    /// The update channel (prereleases on/off) was switched: check again
+    /// once the setting is saved, and drop answers for the old channel.
+    recheck: bool,
 }
 
 impl UpdateFlow {
@@ -336,6 +339,11 @@ impl UpdateFlow {
     }
 
     fn preload(&mut self, pending: Option<UpdateInfo>) {
+        // Until the switched channel is saved and checked, the core's
+        // pending release may still be the old channel's.
+        if self.recheck {
+            return;
+        }
         if let Some(info) = pending {
             if matches!(self.phase, UpdatePhase::Idle | UpdatePhase::Current) {
                 self.phase = UpdatePhase::Available(info);
@@ -366,6 +374,38 @@ impl UpdateFlow {
         }
     }
 
+    /// The prereleases switch changed: forget what the old channel offered
+    /// and check again from [`UpdateFlow::settings_saved`]. Settings keeps
+    /// the switch disabled while an install runs.
+    pub fn channel_changed(&mut self) {
+        if matches!(self.phase, UpdatePhase::Available(_) | UpdatePhase::Current) {
+            self.phase = UpdatePhase::Idle;
+        }
+        self.recheck = true;
+    }
+
+    /// No settings write is pending any more (and after every finished
+    /// check): run the check a channel switch asked for, once nothing else
+    /// is running.
+    pub fn settings_saved(&mut self, tasks: &Tasks) {
+        if self.take_recheck() {
+            self.check(tasks);
+        }
+    }
+
+    fn take_recheck(&mut self) -> bool {
+        if !self.recheck
+            || matches!(
+                self.phase,
+                UpdatePhase::Checking | UpdatePhase::Installing(_)
+            )
+        {
+            return false;
+        }
+        self.recheck = false;
+        true
+    }
+
     fn begin_check(&mut self) -> bool {
         if matches!(
             self.phase,
@@ -392,6 +432,12 @@ impl UpdateFlow {
     /// it cannot launch the installer.
     pub fn on_op(&mut self, done: &OpDone) -> Vec<Notice> {
         let mut notices = Vec::new();
+        if self.recheck && matches!(done, OpDone::UpdateChecked(_)) {
+            // Started before the channel switch: its answer (or its "the
+            // channel changed" error) is for the old channel.
+            self.phase = UpdatePhase::Idle;
+            return notices;
+        }
         match done {
             OpDone::UpdateChecked(Ok(Some(info))) => {
                 self.phase = UpdatePhase::Available(info.clone());
@@ -725,6 +771,7 @@ mod tests {
             version: version.into(),
             notes: Some("Fixes".into()),
             date: None,
+            prerelease: false,
         }
     }
 
@@ -776,6 +823,35 @@ mod tests {
         );
         assert_eq!(m.update.phase, UpdatePhase::Available(info("0.3.0")));
         assert!(m.update.progress.is_none());
+    }
+
+    #[test]
+    fn a_channel_switch_rechecks_after_the_save() {
+        let mut flow = UpdateFlow::default();
+        flow.on_op(&OpDone::UpdateChecked(Ok(Some(info("0.3.2")))));
+        flow.channel_changed();
+        assert_eq!(flow.phase, UpdatePhase::Idle, "the old offer is gone");
+        // The core still holds the old channel's release until the save lands.
+        flow.preload(Some(info("0.3.2")));
+        assert_eq!(flow.phase, UpdatePhase::Idle);
+        assert!(flow.take_recheck());
+        assert!(!flow.take_recheck(), "once");
+        assert!(flow.begin_check());
+        flow.on_op(&OpDone::UpdateChecked(Ok(Some(info("0.3.3")))));
+        assert_eq!(flow.phase, UpdatePhase::Available(info("0.3.3")));
+
+        // A check already running when the switch happens: its answer is
+        // dropped, then the recheck runs.
+        let mut flow = UpdateFlow::default();
+        assert!(flow.begin_check());
+        flow.channel_changed();
+        assert!(!flow.take_recheck(), "waits for the running check");
+        let notices = flow.on_op(&OpDone::UpdateChecked(Err(
+            "The update channel changed during the check. Check again".into(),
+        )));
+        assert!(notices.is_empty());
+        assert_eq!(flow.phase, UpdatePhase::Idle);
+        assert!(flow.take_recheck());
     }
 
     #[test]

@@ -535,7 +535,7 @@ validated with newer LLVM releases. The toolchain is pinned in
   same/cross cosine), `live_captions` (streams TTS through the live
   worker), `list_devices_smoke`, `capture_sessions_smoke` (one real
   session scan for Teams — run it during a call),
-  `playback_smoke` (plays through the default device), `gpu_libs_real_download`, `live_feed_check` /
+  `playback_smoke` (plays through the default device), `gpu_libs_real_download`, `live_feed_check` / `live_prerelease_check` /
   `real_021_installer_verifies` (updater against the real feed),
   `real_registry_round_trip` (the user's real `Run` key, restored after),
   `dialogs_are_modal_over_the_owner_from_a_worker` (shows real dialogs),
@@ -605,6 +605,18 @@ the repo variable `RELEASE_PRERELEASE` isn't `false`; `releases/latest`
 ignores prereleases; promote with `gh release edit vX.Y.Z
 --prerelease=false --latest`. Rollback runbook and the continuity checks are
 in `docs/RELEASE_CHECKLIST.md`.
+
+**Prerelease channel** (`update_prereleases`, off by default; Settings →
+About → Updates → "Include prereleases"): the check reads
+`api.github.com/repos/…/releases` instead, takes the highest plain `vX.Y.Z`
+tag that isn't a draft (prereleases included) and reads that release's own
+`releases/download/vX.Y.Z/latest.json`; signature + signed-version checks
+are unchanged. `api.github.com` joins the proxy host list only for that
+check (`PRERELEASE_HOSTS`). Switching the channel clears `pending_update`
+(`update_channel_changed`), a check that straddles a switch is discarded,
+and the UI re-checks once the setting is saved (`UpdateFlow::channel_changed`
+→ `settings_saved`). The 60-requests-an-hour unauthenticated API limit
+surfaces as a "try again later" error.
 
 Startup check after 30 s (`check_for_updates` setting) only toasts;
 installing is always a click in Settings → About → Updates and is refused while

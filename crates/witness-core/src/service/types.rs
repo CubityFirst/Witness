@@ -155,4 +155,6 @@ pub struct UpdateInfo {
     pub notes: Option<String>,
     /// Date part (`YYYY-MM-DD`) of the feed's `pub_date`.
     pub date: Option<String>,
+    /// A GitHub prerelease (only offered when `update_prereleases` is on).
+    pub prerelease: bool,
 }

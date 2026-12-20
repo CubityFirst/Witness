@@ -9,6 +9,11 @@
 //!   plugin (`name` alias, leading `v`, RFC 3339 `pub_date`,
 //!   `windows-x86_64-nsis` then `windows-x86_64`), and remember a strictly
 //!   newer release as `pending_update`.
+//!   With `update_prereleases` on, the check first reads GitHub's release
+//!   list (`RELEASES_API`), takes the newest version there (prereleases
+//!   included) and reads *that* release's own `latest.json` instead. The
+//!   list is unsigned like the feed; the signed `version:` check below is
+//!   what makes both safe.
 //! - **Download** (`download_update`, always a click in Settings → About → Updates):
 //!   stream the installer into `%TEMP%\Witness-{ver}-updater-XXXXXX\`, then
 //!   check the `MZ` header and the minisign signature against the embedded
@@ -41,6 +46,14 @@ use std::time::Duration;
 /// `latest.json` of the newest (non-prerelease) GitHub release.
 pub const UPDATE_ENDPOINT: &str =
     "https://github.com/CubityFirst/Witness/releases/latest/download/latest.json";
+
+/// GitHub's release list, newest first, prereleases included (drafts are
+/// never listed for an unauthenticated client). Read only when the user
+/// opted into prereleases.
+const RELEASES_API: &str = "https://api.github.com/repos/CubityFirst/Witness/releases?per_page=30";
+
+/// Each release's assets live under `{RELEASE_DOWNLOAD_BASE}/v{version}/`.
+const RELEASE_DOWNLOAD_BASE: &str = "https://github.com/CubityFirst/Witness/releases/download";
 
 /// minisign public key (key ID 5A06F76D00E6ACD8), verbatim from tauri.conf.json.
 pub const UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVBMDZGNzZEMDBFNkFDRDgKUldUWXJPWUFiZmNHV2l6NDROVllaYWN2R0pMYmY3Rzg4N2EwUTh3bWN3RUN2ci9rRVhQZHgwcGEK";
@@ -75,6 +88,14 @@ const UPDATE_HOSTS: [&str; 3] = [
     "release-assets.githubusercontent.com",
 ];
 
+/// The prerelease check also reads GitHub's release list from the API host.
+const PRERELEASE_HOSTS: [&str; 4] = [
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
 /// The running build's version (the workspace version).
 fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -91,6 +112,8 @@ pub(crate) struct Release {
     pub(crate) url: String,
     /// The `.sig` file contents: base64 of the minisign signature box.
     pub(crate) signature: String,
+    /// Marked as a prerelease in GitHub's release list.
+    pub(crate) prerelease: bool,
 }
 
 impl Release {
@@ -100,6 +123,7 @@ impl Release {
             version: self.version.to_string(),
             notes: self.notes.clone(),
             date: self.date.clone(),
+            prerelease: self.prerelease,
         }
     }
 }
@@ -173,6 +197,7 @@ pub(crate) fn parse_feed(json: &str, current: &semver::Version) -> anyhow::Resul
         date,
         url,
         signature,
+        prerelease: false,
     }))
 }
 
@@ -196,6 +221,85 @@ fn fetch_release(
         .into_string()
         .context("reading the update feed failed")?;
     parse_feed(&body, current)
+}
+
+/// One entry of GitHub's release list (only the fields we read).
+#[derive(Deserialize)]
+struct ListedRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+}
+
+/// A release picked from GitHub's list: its version and whether it is a
+/// prerelease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedVersion {
+    pub(crate) version: semver::Version,
+    pub(crate) prerelease: bool,
+}
+
+/// The newest release in GitHub's list, prereleases included. Only plain
+/// `vX.Y.Z` tags count (every release tag has that form), so the feed URL
+/// built from the version can never carry anything but digits and dots.
+pub(crate) fn newest_listed_release(json: &str) -> anyhow::Result<Option<ListedVersion>> {
+    let releases: Vec<ListedRelease> =
+        serde_json::from_str(json).context("invalid release list")?;
+    Ok(releases
+        .into_iter()
+        .filter(|release| !release.draft)
+        .filter_map(|release| {
+            let version = semver::Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
+            (version.pre.is_empty() && version.build.is_empty()).then_some(ListedVersion {
+                version,
+                prerelease: release.prerelease,
+            })
+        })
+        .max_by(|a, b| a.version.cmp(&b.version)))
+}
+
+/// The `latest.json` a release carries as an asset.
+fn release_feed_url(version: &semver::Version) -> String {
+    format!("{RELEASE_DOWNLOAD_BASE}/v{version}/latest.json")
+}
+
+/// Check the prerelease channel: the newest listed release's own feed.
+fn fetch_newest_release(
+    agent: &ureq::Agent,
+    current: &semver::Version,
+) -> anyhow::Result<Option<Release>> {
+    log::debug!("listing releases at {RELEASES_API}");
+    let response = agent
+        .get(RELEASES_API)
+        .set("Accept", "application/vnd.github+json")
+        .set("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+        .map_err(|error| match error {
+            // GitHub allows 60 unauthenticated API requests an hour per address.
+            ureq::Error::Status(403 | 429, _) => anyhow!(
+                "GitHub is limiting how often the release list can be read. Try again later"
+            ),
+            error => http_error("Update check", error),
+        })?;
+    let body = response
+        .into_string()
+        .context("reading the release list failed")?;
+    let Some(newest) = newest_listed_release(&body)? else {
+        return Ok(None);
+    };
+    if newest.version <= *current {
+        return Ok(None);
+    }
+    let release = fetch_release(agent, &release_feed_url(&newest.version), current)?;
+    Ok(release
+        // The feed must describe the release it was published with.
+        .filter(|release| release.version == newest.version)
+        .map(|release| Release {
+            prerelease: newest.prerelease,
+            ..release
+        }))
 }
 
 /// ureq reports 4xx/5xx as errors; say which status it was, in the plugin's
@@ -323,7 +427,11 @@ fn base64_to_string(b64: &str) -> anyhow::Result<String> {
 
 /// One agent for the feed and the installer download (redirects followed).
 fn agent() -> anyhow::Result<ureq::Agent> {
-    Ok(agent_builder("updater", &UPDATE_HOSTS)?
+    agent_for(&UPDATE_HOSTS)
+}
+
+fn agent_for(hosts: &[&str]) -> anyhow::Result<ureq::Agent> {
+    Ok(agent_builder("updater", hosts)?
         .timeout_read(READ_TIMEOUT)
         .build())
 }
@@ -914,8 +1022,9 @@ pub(crate) fn spawn_startup_check(core: Arc<AppCore>) {
                         info.current_version,
                         info.version
                     );
+                    let kind = if info.prerelease { " (prerelease)" } else { "" };
                     core.toast(&format!(
-                        "Witness {} is available. Install it from Settings → About.",
+                        "Witness {}{kind} is available. Install it from Settings → About.",
                         info.version
                     ));
                 }
@@ -935,12 +1044,31 @@ impl AppCore {
     pub fn check_for_update(&self) -> CoreResult<Option<UpdateInfo>> {
         super::assert_off_ui_thread("check_for_update");
         let current = semver::Version::parse(current_version()).map_err(super::err)?;
-        let release = agent()
-            .and_then(|agent| fetch_release(&agent, UPDATE_ENDPOINT, &current))
-            .map_err(super::err)?;
+        let prereleases = self.state.settings.lock().unwrap().update_prereleases;
+        let release = if prereleases {
+            agent_for(&PRERELEASE_HOSTS).and_then(|agent| fetch_newest_release(&agent, &current))
+        } else {
+            agent().and_then(|agent| fetch_release(&agent, UPDATE_ENDPOINT, &current))
+        }
+        .map_err(super::err)?;
         let info = release.as_ref().map(Release::info);
-        *self.pending_update.lock().unwrap() = release;
+        // Lock order: pending_update, then settings (`update_settings` never
+        // holds both). It clears the pending release after switching the
+        // channel, so an answer for the other channel is never kept.
+        let mut pending = self.pending_update.lock().unwrap();
+        if self.state.settings.lock().unwrap().update_prereleases != prereleases {
+            return Err("The update channel changed during the check. Check again".into());
+        }
+        *pending = release;
         Ok(info)
+    }
+
+    /// `update_prereleases` was switched: a release found on the other
+    /// channel is no longer on offer. Called by `update_settings` after the
+    /// settings lock is released (the check holds pending_update, then
+    /// settings).
+    pub(crate) fn update_channel_changed(&self) {
+        *self.pending_update.lock().unwrap() = None;
     }
 
     /// The release found by the most recent check (startup or manual). [ui-ok]
@@ -1110,6 +1238,61 @@ mod tests {
     fn feed_rejects_garbage() {
         assert!(parse_feed("<html>", &v("0.2.1")).is_err());
         assert!(parse_feed(r#"{"version":"latest"}"#, &v("0.2.1")).is_err());
+    }
+
+    // --- prerelease channel ------------------------------------------------
+
+    /// GitHub's release list, trimmed to the fields that matter, newest
+    /// first as GitHub returns it.
+    const RELEASE_LIST: &str = r#"[
+        {"tag_name": "v0.4.0", "draft": true, "prerelease": false},
+        {"tag_name": "v0.3.3", "draft": false, "prerelease": true, "body": "notes"},
+        {"tag_name": "v0.3.2", "draft": false, "prerelease": false},
+        {"tag_name": "v0.3.1", "draft": false, "prerelease": true}
+    ]"#;
+
+    #[test]
+    fn release_list_picks_the_newest_published_release() {
+        let newest = newest_listed_release(RELEASE_LIST).unwrap().unwrap();
+        assert_eq!(newest.version, v("0.3.3"), "drafts never count");
+        assert!(newest.prerelease);
+        // A full release newer than every prerelease wins too.
+        let promoted = r#"[{"tag_name":"v0.3.4","prerelease":false},
+                           {"tag_name":"v0.3.3","prerelease":true}]"#;
+        let newest = newest_listed_release(promoted).unwrap().unwrap();
+        assert_eq!((newest.version, newest.prerelease), (v("0.3.4"), false));
+        // The list's order is not trusted; the highest version wins.
+        let shuffled = r#"[{"tag_name":"v0.2.1"},{"tag_name":"v0.10.0"},{"tag_name":"v0.9.9"}]"#;
+        assert_eq!(
+            newest_listed_release(shuffled).unwrap().unwrap().version,
+            v("0.10.0")
+        );
+    }
+
+    #[test]
+    fn release_list_ignores_tags_that_are_not_plain_versions() {
+        let odd = r#"[
+            {"tag_name": "v9.0.0-rc.1"},
+            {"tag_name": "v9.0.0+build"},
+            {"tag_name": "9.0.0"},
+            {"tag_name": "v9.0.0/../../evil"},
+            {"tag_name": "nightly"},
+            {"tag_name": "v0.3.2"}
+        ]"#;
+        assert_eq!(
+            newest_listed_release(odd).unwrap().unwrap().version,
+            v("0.3.2")
+        );
+        assert_eq!(newest_listed_release("[]").unwrap(), None);
+        assert!(newest_listed_release(r#"{"message":"Not Found"}"#).is_err());
+    }
+
+    #[test]
+    fn release_feed_url_points_at_the_release_assets() {
+        assert_eq!(
+            release_feed_url(&v("0.3.3")),
+            "https://github.com/CubityFirst/Witness/releases/download/v0.3.3/latest.json"
+        );
     }
 
     // --- signatures --------------------------------------------------------
@@ -1572,6 +1755,7 @@ mod tests {
             date: None,
             url: "http://127.0.0.1:9/unused".into(),
             signature,
+            prerelease: false,
         }
     }
 
@@ -1829,6 +2013,10 @@ mod tests {
             "Stop the recording before installing the update"
         );
         *core.state.recorder.lock().unwrap() = crate::state::RecorderState::Idle;
+        // Switching the update channel withdraws the release found on the
+        // other one.
+        core.update_channel_changed();
+        assert!(core.pending_update().is_none());
         discard_scratch_core(core, dir, "updater");
     }
 
@@ -1871,6 +2059,36 @@ mod tests {
     }
 
     // --- network (ignored) -------------------------------------------------
+
+    /// The prerelease channel against the real release list: from an old
+    /// client it offers the newest listed release, signed for its version.
+    #[test]
+    #[ignore = "network: GitHub releases API"]
+    fn live_prerelease_check() {
+        let agent = agent_for(&PRERELEASE_HOSTS).unwrap();
+        let release = fetch_newest_release(&agent, &v("0.1.0"))
+            .unwrap()
+            .expect("an old client is always offered a release");
+        let listed = newest_listed_release(
+            &agent
+                .get(RELEASES_API)
+                .call()
+                .unwrap()
+                .into_string()
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(release.version, listed.version);
+        assert_eq!(release.prerelease, listed.prerelease);
+        let signature =
+            minisign_verify::Signature::decode(&base64_to_string(&release.signature).unwrap())
+                .unwrap();
+        assert_eq!(
+            signed_version(signature.trusted_comment()),
+            Some(release.version.to_string().as_str())
+        );
+    }
 
     /// The live feed through the real agent (SChannel + system proxy).
     #[test]

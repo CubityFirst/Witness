@@ -33,20 +33,29 @@ impl UpdatesSection {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, cx: &mut UiCtx) {
-        let flow = &cx.shell.update;
+        let fake = debug_update_flow();
+        let flow = fake.as_ref().unwrap_or(&cx.shell.update);
         let label = version_label(env!("CARGO_PKG_VERSION"), &flow.phase);
         let action = action(flow);
         let notes = release_notes(&flow.phase).map(str::to_owned);
+        let prerelease = prerelease_note(&flow.phase);
         let fraction = install_fraction(flow);
+        // The release being installed came from the current channel; a switch
+        // now could leave its re-check waiting behind a failed install.
+        let installing = matches!(flow.phase, UpdatePhase::Installing(_));
         let mut check = cx.settings.current().check_for_updates;
+        let mut prereleases = cx.settings.current().update_prereleases;
 
-        let (clicked, check_changed) = section(ui, "Updates", |ui| {
+        let (clicked, check_changed, prereleases_changed) = section(ui, "Updates", |ui| {
             let clicked = row(
                 ui,
                 "update-version",
                 Slot::Fit,
                 |ui| {
                     let id = title(ui, &label);
+                    if let Some(prerelease) = &prerelease {
+                        note(ui, prerelease);
+                    }
                     // Plain text, like the `<p>` (no markdown rendering).
                     if let Some(notes) = &notes {
                         note(ui, notes);
@@ -83,7 +92,16 @@ impl UpdatesSection {
                 "Looks for a new version shortly after launch. No meeting data is sent.",
             )
             .changed();
-            (clicked, check_changed)
+            widgets::group_divider(ui);
+            let prereleases_changed = toggle(
+                ui,
+                !installing,
+                &mut prereleases,
+                "Include prereleases",
+                "Also offers test builds before they become a full release. They may have more bugs.",
+            )
+            .changed();
+            (clicked, check_changed, prereleases_changed)
         });
 
         if clicked {
@@ -97,6 +115,49 @@ impl UpdatesSection {
             next.check_for_updates = check;
             cx.settings.save(next, cx.tasks);
         }
+        if prereleases_changed {
+            let mut next = cx.settings.current().clone();
+            next.update_prereleases = prereleases;
+            cx.settings.save(next, cx.tasks);
+            // Checks the switched channel once the setting is saved.
+            cx.shell.update.channel_changed();
+        }
+    }
+}
+
+/// Debug builds only, for passive snapshots: `WITNESS_DEBUG_UPDATE=prerelease`
+/// shows a prerelease on offer (`=release` a full release). Rendered only;
+/// the real update state is untouched and Install still acts on it.
+#[cfg(debug_assertions)]
+fn debug_update_flow() -> Option<UpdateFlow> {
+    let prerelease = match std::env::var("WITNESS_DEBUG_UPDATE").as_deref() {
+        Ok("prerelease") => true,
+        Ok("release") => false,
+        _ => return None,
+    };
+    let mut flow = UpdateFlow::default();
+    flow.phase = UpdatePhase::Available(witness_core::service::UpdateInfo {
+        current_version: env!("CARGO_PKG_VERSION").into(),
+        version: "9.9.9".into(),
+        notes: Some("See the release page for what changed.".into()),
+        date: None,
+        prerelease,
+    });
+    Some(flow)
+}
+
+#[cfg(not(debug_assertions))]
+fn debug_update_flow() -> Option<UpdateFlow> {
+    None
+}
+
+/// Says that the release on offer is a prerelease.
+fn prerelease_note(phase: &UpdatePhase) -> Option<String> {
+    match phase {
+        UpdatePhase::Available(info) | UpdatePhase::Installing(info) if info.prerelease => {
+            Some(format!("{} is a prerelease, a test build.", info.version))
+        }
+        _ => None,
     }
 }
 
@@ -132,6 +193,9 @@ fn action(flow: &UpdateFlow) -> Action {
 /// The About category's summary: the version and the update state.
 pub(super) fn summary(version: &str, flow: &UpdateFlow) -> String {
     match &flow.phase {
+        UpdatePhase::Available(info) if info.prerelease => {
+            format!("Witness {version} · {} prerelease available", info.version)
+        }
         UpdatePhase::Available(info) => format!("Witness {version} · {} available", info.version),
         UpdatePhase::Installing(info) => format!("Installing Witness {}…", info.version),
         UpdatePhase::Checking => format!("Witness {version} · checking for updates…"),
@@ -162,6 +226,7 @@ mod tests {
             version: "0.3.0".into(),
             notes: notes.map(String::from),
             date: Some("2026-10-05".into()),
+            prerelease: false,
         }
     }
 
@@ -218,5 +283,26 @@ mod tests {
         assert_eq!(summary("0.2.1", &flow), "Witness 0.2.1 · 0.3.0 available");
         flow.phase = UpdatePhase::Installing(info(None));
         assert_eq!(summary("0.2.1", &flow), "Installing Witness 0.3.0…");
+    }
+
+    #[test]
+    fn prereleases_are_named_as_such() {
+        let pre = UpdateInfo {
+            prerelease: true,
+            ..info(None)
+        };
+        assert_eq!(prerelease_note(&UpdatePhase::Available(info(None))), None);
+        assert_eq!(
+            prerelease_note(&UpdatePhase::Available(pre.clone())).as_deref(),
+            Some("0.3.0 is a prerelease, a test build.")
+        );
+        assert!(prerelease_note(&UpdatePhase::Installing(pre.clone())).is_some());
+        assert_eq!(prerelease_note(&UpdatePhase::Current), None);
+        let mut flow = UpdateFlow::default();
+        flow.phase = UpdatePhase::Available(pre);
+        assert_eq!(
+            summary("0.2.1", &flow),
+            "Witness 0.2.1 · 0.3.0 prerelease available"
+        );
     }
 }

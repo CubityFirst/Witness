@@ -155,7 +155,9 @@ input:
   `WITNESS_DEBUG_AI_SETTINGS=on|error|other`
   (the AI assistant section configured, with a model list and a test
   result — or an http:// base URL error and a 401, or a base URL on
-  another host than the saved key; shown, never saved).
+  another host than the saved key; shown, never saved),
+  `WITNESS_DEBUG_UPDATE=prerelease|release` (About → Updates offering a
+  prerelease or a full release; shown only).
 - Transcript: `WITNESS_DEBUG_SYNTHETIC=1`,
   `WITNESS_DEBUG_TRANSCRIPT_{NOTES,SEGMENT,HIGHLIGHT,MENU,VOLUME,RENAME}`,
   `WITNESS_DEBUG_TRANSCRIPT_FIND=<query>[,<hit>]`,

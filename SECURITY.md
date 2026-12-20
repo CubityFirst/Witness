@@ -82,7 +82,9 @@ Security-sensitive changes should preserve these invariants:
   the window and is logged, never interpreted as a command); and
 - the updater installs only an installer whose minisign signature verifies
   against the pinned public key and whose signed trusted comment carries the
-  same `version:` as the update feed.
+  same `version:` as the update feed (prereleases, offered only when the
+  user opts in, go through the same check: the release list that names
+  them is unsigned like the feed).
 
 ## Temporary advisory acceptance
 

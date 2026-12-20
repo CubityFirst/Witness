@@ -537,10 +537,16 @@ impl WitnessApp {
                 if outcome.data_dir_saved {
                     self.shell.settings_tick += 1;
                 }
+                if !self.settings.is_saving() {
+                    self.shell.update.settings_saved(&self.tasks);
+                }
             }
             OpDone::UpdateChecked(_) => {
                 for notice in self.shell.update.on_op(&done) {
                     self.toasts.push(notice);
+                }
+                if !self.settings.is_saving() {
+                    self.shell.update.settings_saved(&self.tasks);
                 }
             }
             OpDone::UpdateDownloaded(result) => match result {
