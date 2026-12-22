@@ -31,10 +31,25 @@ impl StreamResampler {
                 scratch: Vec::new(),
             });
         }
+        // At exactly 3:1 (48 → 16 kHz) every output falls on a filter point, so
+        // linear interpolation computes a second filter only to weight it by 0.
+        let interpolation = if out_rate.checked_mul(3) == Some(in_rate) {
+            SincInterpolationType::Nearest
+        } else {
+            SincInterpolationType::Linear
+        };
+        StreamResampler::with_interpolation(in_rate, out_rate, interpolation)
+    }
+
+    fn with_interpolation(
+        in_rate: u32,
+        out_rate: u32,
+        interpolation: SincInterpolationType,
+    ) -> Result<StreamResampler> {
         let params = SincInterpolationParameters {
             sinc_len: 128,
             f_cutoff: Some(0.95),
-            interpolation: SincInterpolationType::Linear,
+            interpolation,
             oversampling_factor: 128,
             window: WindowFunction::Blackman2,
         };
@@ -256,6 +271,38 @@ mod tests {
         let streamed = stream_with_pattern(&input, 48_000, 16_000, &[13, 2048, 5, 777]);
 
         assert_eq!(one_shot, streamed);
+    }
+
+    /// Same positions, same filter: bit for bit, not just close.
+    #[test]
+    fn three_to_one_is_bit_identical_to_linear_interpolation() {
+        let mut linear =
+            StreamResampler::with_interpolation(48_000, 16_000, SincInterpolationType::Linear)
+                .unwrap();
+        let mut nearest = StreamResampler::new(48_000, 16_000).unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut same = |input: Option<&[f32]>| {
+            let [a, b] = [&mut linear, &mut nearest].map(|r| match input {
+                Some(input) => r.push(input).unwrap(),
+                None => r.finish().unwrap(),
+            });
+            assert_eq!(a.len(), b.len());
+            assert!(a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()));
+        };
+        for round in 0..400usize {
+            let noise: Vec<f32> = (0..1 + round * 37 % 5_000)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    // Full scale down to near-silence, and digital silence.
+                    let gain = [1.0, 0.1, 1e-4, 1e-20, 0.0][round % 5];
+                    ((seed >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * gain
+                })
+                .collect();
+            same(Some(&noise));
+        }
+        same(None);
     }
 
     #[test]

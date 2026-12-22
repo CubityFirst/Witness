@@ -21,7 +21,7 @@ use audiopus::{Application, Channels, SampleRate};
 use ogg::writing::PacketWriteEndInfo;
 use ogg::PacketWriter;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 /// 20 ms @ 48 kHz. Every archived packet is exactly one FRAME — the
@@ -29,6 +29,41 @@ use std::path::Path;
 pub(crate) const FRAME: usize = 960;
 /// Recommended max packet size per RFC.
 pub(crate) const MAX_PACKET: usize = 4000;
+
+/// Reads a mono i16 WAV one Opus frame at a time; hound's sample iterator
+/// costs a checked read per sample.
+struct PcmBlocks {
+    reader: BufReader<File>,
+    /// Samples the header promises that have not been read yet.
+    left: u32,
+    bytes: Vec<u8>,
+    frame: Vec<i16>,
+}
+
+impl PcmBlocks {
+    fn new(wav: hound::WavReader<BufReader<File>>) -> PcmBlocks {
+        PcmBlocks {
+            left: wav.len(),
+            reader: wav.into_inner(), // positioned at the first sample
+            bytes: vec![0; FRAME * 2],
+            frame: vec![0; FRAME],
+        }
+    }
+
+    /// The next [`FRAME`] samples, silence past the end. A file shorter than
+    /// its header says is an error, as it is with hound.
+    fn next_frame(&mut self) -> Result<&[i16]> {
+        let n = (self.left as usize).min(FRAME);
+        let bytes = &mut self.bytes[..n * 2];
+        self.reader.read_exact(bytes).context("reading WAV")?;
+        self.left -= n as u32;
+        for (sample, b) in self.frame.iter_mut().zip(bytes.chunks_exact(2)) {
+            *sample = i16::from_le_bytes([b[0], b[1]]);
+        }
+        self.frame[n..].fill(0);
+        Ok(&self.frame)
+    }
+}
 
 /// Encode `mic` + `loopback` (48 kHz mono i16 WAVs of equal length) into a
 /// stereo Ogg Opus file. `progress` gets 0..1.
@@ -39,9 +74,9 @@ pub fn encode_opus(
     bitrate_kbps: u32,
     mut progress: impl FnMut(f32),
 ) -> Result<()> {
-    let mut mic = hound::WavReader::open(mic_wav)
+    let mic = hound::WavReader::open(mic_wav)
         .with_context(|| format!("opening {}", mic_wav.display()))?;
-    let mut lop = hound::WavReader::open(loopback_wav)
+    let lop = hound::WavReader::open(loopback_wav)
         .with_context(|| format!("opening {}", loopback_wav.display()))?;
     for (name, r) in [("mic", &mic), ("loopback", &lop)] {
         let spec = r.spec();
@@ -49,7 +84,9 @@ pub fn encode_opus(
             bail!("{name} WAV is not 48 kHz mono i16");
         }
     }
-    let total_samples = mic.len().max(lop.len()) as u64;
+    let mut mic = PcmBlocks::new(mic);
+    let mut lop = PcmBlocks::new(lop);
+    let total_samples = mic.left.max(lop.left) as u64;
     if total_samples == 0 {
         bail!("cannot archive an empty recording");
     }
@@ -95,19 +132,17 @@ pub fn encode_opus(
     writer.write_packet(tags, serial, PacketWriteEndInfo::EndPage, 0)?;
 
     // --- audio ---
-    let mut mic_iter = mic.samples::<i16>();
-    let mut lop_iter = lop.samples::<i16>();
     let mut interleaved = vec![0i16; FRAME * 2];
     let mut packet = vec![0u8; MAX_PACKET];
     let mut encoded_samples: u64 = 0;
     let mut packets_on_page = 0u32;
 
     while encoded_samples < total_samples {
-        for i in 0..FRAME {
-            let m = mic_iter.next().transpose()?.unwrap_or(0) as f32;
-            let l = lop_iter.next().transpose()?.unwrap_or(0) as f32;
-            interleaved[i * 2] = (MIX_MAIN * m + MIX_CROSS * l) as i16;
-            interleaved[i * 2 + 1] = (MIX_CROSS * m + MIX_MAIN * l) as i16;
+        let tracks = mic.next_frame()?.iter().zip(lop.next_frame()?);
+        for (out, (&m, &l)) in interleaved.chunks_exact_mut(2).zip(tracks) {
+            let (m, l) = (m as f32, l as f32);
+            out[0] = (MIX_MAIN * m + MIX_CROSS * l) as i16;
+            out[1] = (MIX_CROSS * m + MIX_MAIN * l) as i16;
         }
         let n = encoder
             .encode(&interleaved, &mut packet)
@@ -202,9 +237,9 @@ pub(crate) fn has_mix_tag(data: &[u8]) -> bool {
 /// job, which then keeps the existing transcript — as in 0.2.x).
 fn decode_opus_chunks(
     path: &Path,
+    mut reader: OpusArchiveReader,
     mut on_pcm: impl FnMut(&[f32], &[f32]) -> Result<()>,
 ) -> Result<()> {
-    let mut reader = OpusArchiveReader::open(path)?;
     let mixed = reader.mixed();
     // A lost page header is known from the index alone: fail before any
     // decoding rather than at the hole.
@@ -260,11 +295,15 @@ fn decode_opus_chunks(
 pub fn decode_opus(path: &Path) -> Result<(Vec<f32>, Vec<f32>)> {
     let mut mic = Vec::new();
     let mut lop = Vec::new();
-    decode_opus_chunks(path, |mic_chunk, lop_chunk| {
-        mic.extend_from_slice(mic_chunk);
-        lop.extend_from_slice(lop_chunk);
-        Ok(())
-    })?;
+    decode_opus_chunks(
+        path,
+        OpusArchiveReader::open(path)?,
+        |mic_chunk, lop_chunk| {
+            mic.extend_from_slice(mic_chunk);
+            lop.extend_from_slice(lop_chunk);
+            Ok(())
+        },
+    )?;
     Ok((mic, lop))
 }
 
@@ -278,8 +317,11 @@ pub enum ArchiveTrack {
 /// retains both complete tracks concurrently.
 pub fn decode_opus_track_16k(path: &Path, track: ArchiveTrack) -> Result<Vec<f32>> {
     let mut resampler = crate::resample::StreamResampler::new(48_000, 16_000)?;
-    let mut output = Vec::new();
-    decode_opus_chunks(path, |mic, loopback| {
+    let reader = OpusArchiveReader::open(path)?;
+    // Room for the whole track plus what the resampler's flush adds (under two
+    // input blocks): growing would copy it and hold up to twice its size.
+    let mut output = Vec::with_capacity(reader.indexed_samples() as usize / 3 + 2048);
+    decode_opus_chunks(path, reader, |mic, loopback| {
         let input = match track {
             ArchiveTrack::Mic => mic,
             ArchiveTrack::Loopback => loopback,
@@ -296,7 +338,6 @@ mod tests {
     use super::*;
     use audiopus::coder::Decoder;
     use ogg::PacketReader;
-    use std::io::BufReader;
 
     fn write_test_wav(path: &Path, seconds: u32, tone_hz: Option<f32>) {
         let spec = hound::WavSpec {
@@ -345,6 +386,36 @@ mod tests {
             ((l2 / n as f64) as f32).sqrt(),
             ((r2 / n as f64) as f32).sqrt(),
         )
+    }
+
+    #[test]
+    fn frames_match_hound_and_a_short_file_is_an_error() {
+        let path = std::env::temp_dir().join(format!("witness-pcm-{}.wav", std::process::id()));
+        write_test_wav(&path, 1, Some(441.0));
+        // Not a whole number of frames.
+        let mut samples: Vec<i16> = hound::WavReader::open(&path)
+            .unwrap()
+            .into_samples()
+            .map(|s| s.unwrap())
+            .collect();
+        samples.truncate(FRAME * 2 + 7);
+        let spec = hound::WavReader::open(&path).unwrap().spec();
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        samples.iter().for_each(|&s| w.write_sample(s).unwrap());
+        w.finalize().unwrap();
+
+        let mut blocks = PcmBlocks::new(hound::WavReader::open(&path).unwrap());
+        let read: Vec<i16> = (0..5)
+            .flat_map(|_| blocks.next_frame().unwrap().to_vec())
+            .collect();
+        assert_eq!(read[..samples.len()], samples);
+        assert!(read[samples.len()..].iter().all(|&s| s == 0));
+
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() - 2).unwrap();
+        let mut blocks = PcmBlocks::new(hound::WavReader::open(&path).unwrap());
+        assert!((0..3).any(|_| blocks.next_frame().is_err()));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -398,6 +469,12 @@ mod tests {
         assert!((mic_16k.len() as i64 - 3 * 16_000).unsigned_abs() < 640);
         assert!(rms(&mic_16k) > 0.1);
         assert!(rms(&lop_16k) < 0.05);
+
+        // Reserved once, and tightly: a grown Vec would not fit this formula.
+        let reserved = OpusArchiveReader::open(&out).unwrap().indexed_samples() as usize / 3 + 2048;
+        for track in [&mic_16k, &lop_16k] {
+            assert!(track.len() <= reserved && track.capacity() == reserved);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
