@@ -296,10 +296,11 @@ const NEEDS_REVIEW: &str = "m.deleted_at IS NULL AND m.review_skipped = 0 AND sp
                                          THEN 'Speaker ' || substr(sp.label, 2)
                                          ELSE sp.label END))";
 
-/// Per-speaker talk time, for the review queries.
-const TALK_CTE: &str = "talk AS (
-     SELECT speaker_id, SUM(end_ms - start_ms) AS ms FROM segments
-     WHERE speaker_id IS NOT NULL GROUP BY speaker_id)";
+/// Talk time of `speakers sp` (NULL without segments), for the review
+/// queries: answered from `idx_segments_speaker` alone, and only for the
+/// speakers the rest of the WHERE clause kept.
+const TALK_MS: &str = "(SELECT SUM(t.end_ms - t.start_ms) FROM segments t
+     WHERE t.speaker_id = sp.id)";
 
 /// A remote speaker waiting for the user ([`NEEDS_REVIEW`]).
 #[derive(Debug, Clone, Serialize)]
@@ -400,7 +401,6 @@ impl Db {
             "backup destination already exists: {}",
             destination.display()
         );
-        let source = self.conn.lock().unwrap();
         let mut snapshot = Connection::open_with_flags(
             destination,
             OpenFlags::SQLITE_OPEN_CREATE
@@ -409,8 +409,12 @@ impl Db {
         )
         .with_context(|| format!("creating database snapshot {}", destination.display()))?;
         {
+            // Everything else waits for this lock, so copy in one step (the
+            // pause between smaller ones would be slept while holding it) and
+            // check the copy after letting go.
+            let source = self.conn.lock().unwrap();
             let backup = Backup::new(&source, &mut snapshot)?;
-            backup.run_to_completion(128, Duration::from_millis(5), None)?;
+            backup.run_to_completion(i32::MAX, Duration::from_millis(5), None)?;
         }
         let integrity: String = snapshot.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
         anyhow::ensure!(
@@ -628,6 +632,13 @@ impl Db {
                 "ALTER TABLE meetings ADD COLUMN review_skipped INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        // Unversioned on purpose: an index changes no result, and older
+        // schema-7 builds open and maintain it. Without it, deleting a
+        // speaker scans every segment for its foreign key.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_segments_speaker
+             ON segments(speaker_id, start_ms, end_ms);",
+        )?;
         Ok(())
     }
 
@@ -1410,14 +1421,12 @@ impl Db {
     pub fn speakers_to_review(&self) -> Result<Vec<ReviewSpeaker>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "WITH {TALK_CTE}
-             SELECT sp.id, sp.meeting_id, m.title, m.started_at, sp.label, sp.display_name,
-                    sp.person_id, sp.auto_labeled, m.audio_path IS NOT NULL, t.ms,
+            "SELECT sp.id, sp.meeting_id, m.title, m.started_at, sp.label, sp.display_name,
+                    sp.person_id, sp.auto_labeled, m.audio_path IS NOT NULL, {TALK_MS} AS talk_ms,
                     sp.auto_labeled = 0 AND sp.review_dismissed = 1 AS dismissed
              FROM speakers sp
              JOIN meetings m ON m.id = sp.meeting_id
-             JOIN talk t ON t.speaker_id = sp.id
-             WHERE {ASKABLE} AND t.ms >= ?1
+             WHERE {ASKABLE} AND talk_ms >= ?1
              ORDER BY dismissed, sp.auto_labeled, m.started_at DESC, sp.label"
         ))?;
         let mut speakers = stmt
@@ -1439,41 +1448,25 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
-        if speakers.is_empty() {
-            return Ok(speakers);
-        }
 
-        // Each one's longest lines, in one pass.
-        let mut stmt = conn.prepare(&format!(
-            "SELECT speaker_id, id, start_ms, end_ms, text FROM (
-                 SELECT s.speaker_id, s.id, s.start_ms, s.end_ms, s.text,
-                        ROW_NUMBER() OVER (PARTITION BY s.speaker_id
-                                           ORDER BY s.end_ms - s.start_ms DESC, s.start_ms) AS rn
-                 FROM segments s
-                 WHERE s.speaker_id IN (SELECT sp.id FROM speakers sp
-                                        JOIN meetings m ON m.id = sp.meeting_id
-                                        WHERE {ASKABLE}))
-             WHERE rn <= ?1
-             ORDER BY speaker_id, start_ms"
-        ))?;
-        let mut clips: HashMap<i64, Vec<SpeakerClip>> = HashMap::new();
-        let rows = stmt.query_map(params![REVIEW_CLIPS], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                SpeakerClip {
-                    segment_id: row.get(1)?,
-                    start_ms: row.get(2)?,
-                    end_ms: row.get(3)?,
-                    text: row.get(4)?,
-                },
-            ))
-        })?;
-        for row in rows {
-            let (speaker_id, clip) = row?;
-            clips.entry(speaker_id).or_default().push(clip);
-        }
+        // Each one's longest lines. One indexed query per speaker: ranking
+        // them all in a window function sorts every line's text.
+        let mut stmt = conn.prepare(
+            "SELECT id, start_ms, end_ms, text FROM segments WHERE speaker_id = ?1
+             ORDER BY end_ms - start_ms DESC, start_ms, id LIMIT ?2",
+        )?;
         for speaker in &mut speakers {
-            speaker.clips = clips.remove(&speaker.speaker_id).unwrap_or_default();
+            speaker.clips = stmt
+                .query_map(params![speaker.speaker_id, REVIEW_CLIPS], |row| {
+                    Ok(SpeakerClip {
+                        segment_id: row.get(0)?,
+                        start_ms: row.get(1)?,
+                        end_ms: row.get(2)?,
+                        text: row.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            speaker.clips.sort_by_key(|clip| clip.start_ms);
         }
         Ok(speakers)
     }
@@ -1483,12 +1476,10 @@ impl Db {
     pub fn review_counts(&self) -> Result<HashMap<i64, ReviewCount>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "WITH {TALK_CTE}
-             SELECT sp.meeting_id, SUM(sp.auto_labeled = 0), SUM(sp.auto_labeled = 1)
+            "SELECT sp.meeting_id, SUM(sp.auto_labeled = 0), SUM(sp.auto_labeled = 1)
              FROM speakers sp
              JOIN meetings m ON m.id = sp.meeting_id
-             JOIN talk t ON t.speaker_id = sp.id
-             WHERE {NEEDS_REVIEW} AND t.ms >= ?1
+             WHERE {NEEDS_REVIEW} AND {TALK_MS} >= ?1
              GROUP BY sp.meeting_id"
         ))?;
         let rows = stmt
@@ -1510,12 +1501,10 @@ impl Db {
     pub fn meetings_needing_review(&self) -> Result<Vec<Meeting>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "WITH {TALK_CTE}
-             SELECT {} FROM meetings WHERE id IN (
+            "SELECT {} FROM meetings WHERE id IN (
                  SELECT sp.meeting_id FROM speakers sp
                  JOIN meetings m ON m.id = sp.meeting_id
-                 JOIN talk t ON t.speaker_id = sp.id
-                 WHERE {NEEDS_REVIEW} AND t.ms >= ?1)
+                 WHERE {NEEDS_REVIEW} AND {TALK_MS} >= ?1)
              ORDER BY started_at DESC",
             Self::MEETING_COLS
         ))?;
@@ -1839,10 +1828,69 @@ impl Db {
         )
     }
 
+    /// One page of transcript hits when no filter is set: rank inside the
+    /// full-text index and join only the best rows. Joining every match
+    /// first costs a common word more than ranking it. None when hits from
+    /// binned meetings used up the spare rows, so the caller must join.
+    fn search_page_unfiltered(
+        conn: &Connection,
+        expr: &str,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Option<Vec<SearchHit>>> {
+        const SPARE: i64 = 200;
+        let wanted = offset.saturating_add(limit);
+        let ranked_rows = wanted.saturating_add(SPARE);
+        let mut ranked = conn.prepare(
+            "SELECT rowid, snippet(segments_fts, 0, ?1, ?2, ' … ', 12)
+             FROM segments_fts WHERE segments_fts MATCH ?3
+             ORDER BY bm25(segments_fts), rowid LIMIT ?4",
+        )?;
+        let mut joined = conn.prepare(
+            "SELECT m.id, m.title, m.started_at, s.start_ms, sp.display_name
+             FROM segments s
+             JOIN meetings m ON m.id = s.meeting_id
+             LEFT JOIN speakers sp ON sp.id = s.speaker_id
+             WHERE s.id = ?1 AND m.deleted_at IS NULL",
+        )?;
+        let mut rows = ranked.query(params![SNIPPET_OPEN, SNIPPET_CLOSE, expr, ranked_rows])?;
+        let (mut seen, mut live) = (0i64, 0i64);
+        let mut hits = Vec::new();
+        while live < wanted {
+            let Some(row) = rows.next()? else {
+                // Fewer matches than asked for: this is all of them.
+                return Ok((seen < ranked_rows).then_some(hits));
+            };
+            seen += 1;
+            let segment_id: i64 = row.get(0)?;
+            let hit = joined
+                .query_row(params![segment_id], |joined| {
+                    Ok(SearchHit {
+                        meeting_id: joined.get(0)?,
+                        meeting_title: joined.get(1)?,
+                        started_at: joined.get(2)?,
+                        segment_id,
+                        start_ms: joined.get(3)?,
+                        speaker_name: joined.get(4)?,
+                        snippet: row.get(1)?,
+                    })
+                })
+                .optional()?;
+            if let Some(hit) = hit {
+                live += 1;
+                if live > offset {
+                    hits.push(hit);
+                }
+            }
+        }
+        Ok(Some(hits))
+    }
+
+    /// One page of transcript hits, joining every match before ranking.
     #[allow(clippy::too_many_arguments)]
-    pub fn search(
-        &self,
-        query: &str,
+    fn search_page_joined(
+        conn: &Connection,
+        expr: &str,
         offset: i64,
         limit: i64,
         person_id: Option<i64>,
@@ -1850,10 +1898,6 @@ impl Db {
         date_from: Option<&str>,
         date_to: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
-        let conn = self.conn.lock().unwrap();
-        let Some(expr) = Self::build_match_expr(&conn, query) else {
-            return Ok(vec![]);
-        };
         let mut sql = String::from(
             "SELECT m.id, m.title, m.started_at, s.id, s.start_ms, sp.display_name,
                     snippet(segments_fts, 0, ?1, ?2, ' … ', 12)
@@ -1866,10 +1910,19 @@ impl Db {
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![
             Box::new(SNIPPET_OPEN),
             Box::new(SNIPPET_CLOSE),
-            Box::new(expr.clone()),
+            Box::new(expr.to_string()),
         ];
         if let Some(pid) = person_id {
-            sql.push_str(&format!(" AND sp.person_id = ?{}", args.len() + 1));
+            // Their lines come from the speaker index, so the matches of
+            // everyone else are dropped before any join. The `+` keeps the
+            // list a filter: as a rowid lookup it would search once per line.
+            sql.push_str(&format!(
+                " AND +segments_fts.rowid IN (
+                      SELECT ps.id FROM speakers psp JOIN segments ps ON ps.speaker_id = psp.id
+                      WHERE psp.person_id = ?{0})
+                  AND sp.person_id = ?{0}",
+                args.len() + 1
+            ));
             args.push(Box::new(pid));
         }
         if let Some(track) = track {
@@ -1889,7 +1942,7 @@ impl Db {
             args.push(Box::new(to.to_string()));
         }
         sql.push_str(&format!(
-            " ORDER BY bm25(segments_fts) LIMIT ?{} OFFSET ?{}",
+            " ORDER BY bm25(segments_fts), s.id LIMIT ?{} OFFSET ?{}",
             args.len() + 1,
             args.len() + 2
         ));
@@ -1897,7 +1950,7 @@ impl Db {
         args.push(Box::new(offset));
 
         let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt
+        let rows = stmt
             .query_map(
                 rusqlite::params_from_iter(args.iter().map(|a| a.as_ref())),
                 |row| {
@@ -1913,6 +1966,37 @@ impl Db {
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search(
+        &self,
+        query: &str,
+        offset: i64,
+        limit: i64,
+        person_id: Option<i64>,
+        track: Option<&str>,
+        date_from: Option<&str>,
+        date_to: Option<&str>,
+    ) -> Result<Vec<SearchHit>> {
+        let conn = self.conn.lock().unwrap();
+        let Some(expr) = Self::build_match_expr(&conn, query) else {
+            return Ok(vec![]);
+        };
+        let unfiltered =
+            person_id.is_none() && track.is_none() && date_from.is_none() && date_to.is_none();
+        let page = if unfiltered {
+            Self::search_page_unfiltered(&conn, &expr, offset, limit)?
+        } else {
+            None
+        };
+        let mut rows = match page {
+            Some(rows) => rows,
+            None => Self::search_page_joined(
+                &conn, &expr, offset, limit, person_id, track, date_from, date_to,
+            )?,
+        };
 
         // Meeting-notes hits (segment_id = -1 → open the meeting, no seek).
         // Speaker/track filters don't apply to notes, so skip them then;
@@ -3250,6 +3334,459 @@ mod tests {
         assert!((alice_row.sample_seconds - 8.0).abs() < 1e-9);
         // Confirming again changes nothing.
         assert_eq!(db.confirm_auto_labels(&[guess]).unwrap(), 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let mut rows = stmt.raw_query();
+        let mut plan = String::new();
+        while let Some(row) = rows.next().unwrap() {
+            plan += &row.get::<_, String>(3).unwrap();
+            plan.push('\n');
+        }
+        plan
+    }
+
+    /// A database from a build without the speaker index (same
+    /// `user_version`) gets it on open.
+    #[test]
+    fn speaker_index_is_added_to_an_existing_schema_seven_database() {
+        let (db, dir) = test_db("speaker-index");
+        let lookup = "SELECT 1 FROM segments WHERE speaker_id = 1";
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP INDEX idx_segments_speaker;")
+            .unwrap();
+        assert!(plan(&db.conn.lock().unwrap(), lookup).contains("SCAN segments"));
+        drop(db);
+
+        let db = Db::open(&dir.join("test.db")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            assert!(plan(&conn, lookup).contains("idx_segments_speaker (speaker_id=?)"));
+            let version: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 7, "0.3.3 must still open the database");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// xorshift64: reproducible randomness for the equivalence tests.
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % n
+        }
+        fn one_in(&mut self, n: u64) -> bool {
+            self.below(n) == 0
+        }
+    }
+
+    /// A small archive in every state the queries tell apart: binned and
+    /// skipped meetings; named, guessed, set-aside, odd-labelled and silent
+    /// speakers; lines without a speaker, empty lines and equal times.
+    fn random_archive(db: &Db, seed: u64) {
+        let mut rng = Rng(seed);
+        let people: Vec<i64> = {
+            let conn = db.conn.lock().unwrap();
+            (0..6)
+                .map(|i| {
+                    conn.execute(
+                        "INSERT INTO people (name, embedding, created_at) VALUES (?1, x'', '')",
+                        params![format!("Person {i}")],
+                    )
+                    .unwrap();
+                    conn.last_insert_rowid()
+                })
+                .collect()
+        };
+        for m in 0..60 {
+            let day = 1 + rng.below(20);
+            let id = db
+                .create_meeting(
+                    &format!("M{m}"),
+                    &format!("2026-08-{day:02}T09:00:00Z"),
+                    "auto",
+                )
+                .unwrap();
+            let mut speakers = vec![remote_speaker("me", "Me", None, false)];
+            for label in ["S1", "S2", "S3", "X4"].iter().take(rng.below(5) as usize) {
+                let person = people[rng.below(6) as usize];
+                let default = default_speaker_name(label);
+                speakers.push(match rng.below(5) {
+                    0 => remote_speaker(label, &format!("Person {person}"), Some(person), false),
+                    1 | 2 => remote_speaker(label, &format!("Person {person}"), Some(person), true),
+                    _ => remote_speaker(label, &default, None, false),
+                });
+            }
+            let lines: Vec<NewSegment> = (0..rng.below(30))
+                .map(|_| {
+                    let who = rng.below(speakers.len() as u64 + 1) as usize;
+                    let start = rng.below(20) as i64 * 500;
+                    let text: Vec<String> = (0..rng.below(9))
+                        .map(|_| match rng.below(12) {
+                            0 => String::new(), // a double space
+                            n => format!("word{}", n * rng.below(4)),
+                        })
+                        .collect();
+                    NewSegment {
+                        speaker_label: speakers.get(who).map(|s| s.label.clone()),
+                        track: if who == 0 { "mic" } else { "loopback" }.into(),
+                        start_ms: start,
+                        end_ms: start + rng.below(6) as i64 * 400,
+                        text: text.join(" "),
+                    }
+                })
+                .collect();
+            db.replace_transcript(id, &speakers, &lines, "test")
+                .unwrap();
+            if rng.one_in(3) {
+                db.set_notes(id, "word0 word5 notes").unwrap();
+            }
+            if rng.one_in(3) {
+                db.set_audio_path(id, "x.opus").unwrap();
+            }
+            if rng.one_in(5) {
+                db.set_review_skipped(id, true).unwrap();
+            }
+            let dismissed: Vec<i64> = db
+                .get_speakers(id)
+                .unwrap()
+                .iter()
+                .filter(|s| s.label != "me" && rng.one_in(4))
+                .map(|s| s.id)
+                .collect();
+            db.set_review_dismissed(&dismissed, true).unwrap();
+            if rng.one_in(5) {
+                db.soft_delete_meeting(id).unwrap();
+            }
+        }
+    }
+
+    /// Run a query as 0.3.3 shipped it; rows as debug text, in order.
+    fn shipped(db: &Db, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn.prepare(sql).unwrap();
+        let columns = stmt.column_count();
+        let rows = stmt
+            .query_map(args, |row| {
+                (0..columns)
+                    .map(|i| {
+                        row.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        rows.map(|r| r.unwrap().join("|")).collect()
+    }
+
+    /// The values of one expected row, formatted as [`shipped`] does.
+    macro_rules! row {
+        ($($v:expr),* $(,)?) => {
+            [$(format!("{:?}", rusqlite::types::Value::from($v))),*].join("|")
+        };
+    }
+
+    const SHIPPED_TALK: &str = "WITH talk AS (
+         SELECT speaker_id, SUM(end_ms - start_ms) AS ms FROM segments
+         WHERE speaker_id IS NOT NULL GROUP BY speaker_id)";
+
+    #[test]
+    fn review_queries_match_the_shipped_ones() {
+        let mut seen = 0;
+        for seed in 1..=8 {
+            let (db, dir) = test_db(&format!("review-equal-{seed}"));
+            random_archive(&db, seed);
+
+            let expected = shipped(
+                &db,
+                &format!(
+                    "{SHIPPED_TALK}
+                     SELECT sp.id, sp.meeting_id, m.title, m.started_at, sp.label, sp.display_name,
+                            sp.person_id, sp.auto_labeled, m.audio_path IS NOT NULL, t.ms,
+                            sp.auto_labeled = 0 AND sp.review_dismissed = 1 AS dismissed
+                     FROM speakers sp
+                     JOIN meetings m ON m.id = sp.meeting_id
+                     JOIN talk t ON t.speaker_id = sp.id
+                     WHERE {ASKABLE} AND t.ms >= ?1
+                     ORDER BY dismissed, sp.auto_labeled, m.started_at DESC, sp.label, sp.id"
+                ),
+                &[&REVIEW_MIN_TALK_MS],
+            );
+            let got = db.speakers_to_review().unwrap();
+            seen += got.len();
+            let mut rows: Vec<_> = got.iter().collect();
+            // Two meetings can start together; that order was never defined.
+            rows.sort_by(|a, b| {
+                (a.dismissed, a.auto_labeled)
+                    .cmp(&(b.dismissed, b.auto_labeled))
+                    .then_with(|| b.started_at.cmp(&a.started_at))
+                    .then_with(|| (&a.label, a.speaker_id).cmp(&(&b.label, b.speaker_id)))
+            });
+            let in_order = |r: &ReviewSpeaker| {
+                (
+                    r.dismissed,
+                    r.auto_labeled,
+                    r.started_at.clone(),
+                    r.label.clone(),
+                )
+            };
+            assert!(got
+                .iter()
+                .map(in_order)
+                .eq(rows.iter().map(|r| in_order(r))));
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|r| {
+                    row![
+                        r.speaker_id,
+                        r.meeting_id,
+                        r.meeting_title.clone(),
+                        r.started_at.clone(),
+                        r.label.clone(),
+                        r.display_name.clone(),
+                        r.person_id,
+                        i64::from(r.auto_labeled),
+                        i64::from(r.has_audio),
+                        r.talk_ms,
+                        i64::from(r.dismissed),
+                    ]
+                })
+                .collect();
+            assert_eq!(rows, expected);
+
+            let expected = shipped(
+                &db,
+                &format!(
+                    "SELECT speaker_id, id, start_ms, end_ms, text FROM (
+                         SELECT s.speaker_id, s.id, s.start_ms, s.end_ms, s.text,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY s.speaker_id
+                                    ORDER BY s.end_ms - s.start_ms DESC, s.start_ms) AS rn
+                         FROM segments s
+                         WHERE s.speaker_id IN (SELECT sp.id FROM speakers sp
+                                                JOIN meetings m ON m.id = sp.meeting_id
+                                                WHERE {ASKABLE}))
+                     WHERE rn <= ?1
+                     ORDER BY speaker_id, start_ms"
+                ),
+                &[&REVIEW_CLIPS],
+            );
+            let mut by_speaker: Vec<_> = got.iter().collect();
+            by_speaker.sort_by_key(|r| r.speaker_id);
+            let clips: Vec<String> = by_speaker
+                .iter()
+                .flat_map(|r| {
+                    r.clips.iter().map(|c| {
+                        row![
+                            r.speaker_id,
+                            c.segment_id,
+                            c.start_ms,
+                            c.end_ms,
+                            c.text.clone()
+                        ]
+                    })
+                })
+                .collect();
+            // The old query also ranked speakers under the talk minimum.
+            let listed: HashSet<String> = got.iter().map(|r| row![r.speaker_id]).collect();
+            let expected: Vec<String> = expected
+                .into_iter()
+                .filter(|r| listed.contains(r.split('|').next().unwrap()))
+                .collect();
+            assert_eq!(clips, expected);
+
+            let expected = shipped(
+                &db,
+                &format!(
+                    "{SHIPPED_TALK}
+                     SELECT sp.meeting_id, SUM(sp.auto_labeled = 0), SUM(sp.auto_labeled = 1)
+                     FROM speakers sp
+                     JOIN meetings m ON m.id = sp.meeting_id
+                     JOIN talk t ON t.speaker_id = sp.id
+                     WHERE {NEEDS_REVIEW} AND t.ms >= ?1
+                     GROUP BY sp.meeting_id"
+                ),
+                &[&REVIEW_MIN_TALK_MS],
+            );
+            let mut counts: Vec<_> = db.review_counts().unwrap().into_iter().collect();
+            counts.sort_by_key(|(id, _)| *id);
+            let counts: Vec<String> = counts
+                .iter()
+                .map(|(id, c)| row![*id, c.unnamed, c.guessed])
+                .collect();
+            assert_eq!(counts, expected);
+
+            let expected = shipped(
+                &db,
+                &format!(
+                    "{SHIPPED_TALK}
+                     SELECT id FROM meetings WHERE id IN (
+                         SELECT sp.meeting_id FROM speakers sp
+                         JOIN meetings m ON m.id = sp.meeting_id
+                         JOIN talk t ON t.speaker_id = sp.id
+                         WHERE {NEEDS_REVIEW} AND t.ms >= ?1)
+                     ORDER BY started_at DESC"
+                ),
+                &[&REVIEW_MIN_TALK_MS],
+            );
+            let needing: Vec<String> = db
+                .meetings_needing_review()
+                .unwrap()
+                .iter()
+                .map(|m| row![m.id])
+                .collect();
+            assert_eq!(needing, expected);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(
+            seen > 100,
+            "the random archives must have speakers to review"
+        );
+    }
+
+    /// The review queries' talk time never reads the segments table itself.
+    #[test]
+    fn review_talk_time_comes_from_the_index() {
+        let (db, dir) = test_db("review-plan");
+        let plan = plan(
+            &db.conn.lock().unwrap(),
+            &format!(
+                "SELECT sp.id FROM speakers sp JOIN meetings m ON m.id = sp.meeting_id
+                 WHERE {NEEDS_REVIEW} AND {TALK_MS} >= 1"
+            ),
+        );
+        assert!(plan.contains("SEARCH t USING COVERING INDEX idx_segments_speaker"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_matches_the_shipped_query() {
+        // Exactly 0.3.3's statement, filters in its order.
+        let shipped_search = |db: &Db,
+                              query: &str,
+                              offset: i64,
+                              limit: i64,
+                              person: Option<i64>,
+                              track: Option<&str>,
+                              from: Option<&str>,
+                              to: Option<&str>| {
+            let expr = Db::build_match_expr(&db.conn.lock().unwrap(), query).unwrap();
+            shipped(
+                db,
+                "SELECT m.id, m.title, m.started_at, s.id, s.start_ms, sp.display_name,
+                        snippet(segments_fts, 0, ?1, ?2, ' … ', 12)
+                 FROM segments_fts
+                 JOIN segments s ON s.id = segments_fts.rowid
+                 JOIN meetings m ON m.id = s.meeting_id
+                 LEFT JOIN speakers sp ON sp.id = s.speaker_id
+                 WHERE segments_fts MATCH ?3 AND m.deleted_at IS NULL
+                   AND (?4 IS NULL OR sp.person_id = ?4) AND (?5 IS NULL OR s.track = ?5)
+                   AND (?6 IS NULL OR m.started_at >= ?6)
+                   AND (?7 IS NULL OR substr(m.started_at, 1, 10) <= ?7)
+                 ORDER BY bm25(segments_fts) LIMIT ?8 OFFSET ?9",
+                &[
+                    &SNIPPET_OPEN,
+                    &SNIPPET_CLOSE,
+                    &expr,
+                    &person,
+                    &track,
+                    &from,
+                    &to,
+                    &limit,
+                    &offset,
+                ],
+            )
+        };
+        let mut found = 0;
+        for seed in 1..=4 {
+            let (db, dir) = test_db(&format!("search-equal-{seed}"));
+            random_archive(&db, seed);
+            for query in [
+                "word0",
+                "word",
+                "word5 word0",
+                "word0 OR word6",
+                "\"word0 word5\"",
+                "zz",
+            ] {
+                for (offset, limit) in [(0, 10), (10, 10), (0, 400), (300, 40), (2_000, 10)] {
+                    for (person, track, from, to) in [
+                        (None, None, None, None),
+                        (Some(2), None, None, None),
+                        (None, Some("mic"), None, None),
+                        (None, None, Some("2026-08-05"), Some("2026-08-12")),
+                        (Some(3), Some("loopback"), Some("2026-08-02"), None),
+                    ] {
+                        let expected =
+                            shipped_search(&db, query, offset, limit, person, track, from, to);
+                        let got: Vec<String> = db
+                            .search(query, offset, limit, person, track, from, to)
+                            .unwrap()
+                            .into_iter()
+                            .filter(|hit| hit.segment_id != -1) // notes hits: unchanged
+                            .map(|h| {
+                                row![
+                                    h.meeting_id,
+                                    h.meeting_title,
+                                    h.started_at,
+                                    h.segment_id,
+                                    h.start_ms,
+                                    h.speaker_name,
+                                    h.snippet,
+                                ]
+                            })
+                            .collect();
+                        assert_eq!(
+                            got, expected,
+                            "{query} {offset} {limit} {person:?} {track:?}"
+                        );
+                        found += got.len();
+                    }
+                }
+            }
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(found > 1_000);
+    }
+
+    /// The best-ranked hits all sit in the bin: more of them than the
+    /// unfiltered page keeps in reserve, so it has to fall back.
+    #[test]
+    fn search_looks_past_a_bin_full_of_better_hits() {
+        let (db, dir) = test_db("search-bin");
+        let meeting = |text: &str, lines: i64| {
+            let id = db
+                .create_meeting("M", "2026-08-01T12:00:00Z", "auto")
+                .unwrap();
+            let lines: Vec<_> = (0..lines).map(|i| line("S1", i, i + 1, text)).collect();
+            db.replace_transcript(id, &[remote_speaker("S1", "A", None, false)], &lines, "t")
+                .unwrap();
+            id
+        };
+        let binned = meeting("budget", 500);
+        let live = meeting("the budget came up once in a much longer line", 3);
+        db.soft_delete_meeting(binned).unwrap();
+        let conn = db.conn.lock().unwrap();
+        assert!(Db::search_page_unfiltered(&conn, "budget", 0, 40)
+            .unwrap()
+            .is_none());
+        drop(conn);
+        let hits = db.search("budget", 0, 40, None, None, None, None).unwrap();
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| h.meeting_id == live));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

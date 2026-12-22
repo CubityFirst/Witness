@@ -4,12 +4,13 @@
 //! streams ([`crate::db::Db::for_each_stats_segment`]); nothing is stored.
 //!
 //! Me = the mic track; everyone else = the loopback track. Words are
-//! counted by [`words`], so totals here can differ a little from People's
+//! counted by [`Words`], so totals here can differ a little from People's
 //! space-counted ones.
 
 use crate::db::{Meeting, PersonMeetingStat, StatsSegmentRow};
 use chrono::{DateTime, Datelike, Local, Timelike};
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// Phrases counted under "Filler words" (every use, so "like" also counts
 /// "I'd like to"). Lower case; at most two words.
@@ -304,12 +305,60 @@ pub struct StatsReport {
 
 /// The words of a transcript line: lower case, split on anything but
 /// letters, digits and apostrophes (curly ones straightened), edge
-/// apostrophes trimmed.
-pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
-        .map(|w| w.trim_matches(|c| c == '\'' || c == '\u{2019}'))
-        .filter(|w| !w.is_empty())
-        .map(|w| w.replace('\u{2019}', "'").to_lowercase())
+/// apostrophes trimmed. Held in buffers reused from line to line: an
+/// archive has millions of words, too many to allocate one by one.
+#[derive(Default)]
+struct Words {
+    text: String,
+    /// Where each word lies in `text`.
+    spans: Vec<Range<usize>>,
+}
+
+impl Words {
+    fn read(&mut self, line: &str) {
+        self.text.clear();
+        self.spans.clear();
+        for word in line
+            .split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
+            .map(|w| w.trim_matches(['\'', '\u{2019}']))
+            .filter(|w| !w.is_empty())
+        {
+            let start = self.text.len();
+            if word.is_ascii() {
+                self.text.push_str(word);
+                self.text[start..].make_ascii_lowercase();
+            } else {
+                self.text
+                    .push_str(&word.replace('\u{2019}', "'").to_lowercase());
+            }
+            self.spans.push(start..self.text.len());
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.spans.iter().map(|span| &self.text[span.clone()])
+    }
+
+    /// How often `a` is directly followed by `b`.
+    fn pairs(&self, a: &str, b: &str) -> u64 {
+        self.iter()
+            .zip(self.iter().skip(1))
+            .filter(|&(x, y)| x == a && y == b)
+            .count() as u64
+    }
+}
+
+fn count_word(counts: &mut HashMap<String, u64>, word: &str) {
+    match counts.get_mut(word) {
+        Some(count) => *count += 1,
+        None => {
+            counts.insert(word.to_owned(), 1);
+        }
+    }
 }
 
 /// Whether a word belongs in a word cloud.
@@ -319,10 +368,12 @@ fn cloud_worthy(word: &str) -> bool {
         && !STOPWORDS.contains(&word)
 }
 
-/// The `n` most used words, ties alphabetical (stable across reloads).
+/// The `n` most used [`cloud_worthy`] words, ties alphabetical (stable
+/// across reloads).
 fn top_words(counts: HashMap<String, u64>, n: usize) -> Vec<WordCount> {
     let mut words: Vec<WordCount> = counts
         .into_iter()
+        .filter(|(word, _)| cloud_worthy(word))
         .map(|(word, count)| WordCount { word, count })
         .collect();
     words.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.word.cmp(&b.word)));
@@ -334,6 +385,9 @@ fn top_words(counts: HashMap<String, u64>, n: usize) -> Vec<WordCount> {
 /// (meeting, then start time).
 pub struct StatsBuilder {
     report: StatsReport,
+    words: Words,
+    /// Every word said, stopwords included: [`StatsBuilder::finish`] picks
+    /// from the few distinct words instead of testing each one spoken.
     my_counts: HashMap<String, u64>,
     their_counts: HashMap<String, u64>,
     /// The speaker turn being followed (for the longest monologue).
@@ -413,6 +467,7 @@ impl StatsBuilder {
         report.people = totals;
         StatsBuilder {
             report,
+            words: Words::default(),
             my_counts: HashMap::new(),
             their_counts: HashMap::new(),
             turn: None,
@@ -422,7 +477,8 @@ impl StatsBuilder {
     /// Count one transcript line.
     pub fn add(&mut self, seg: &StatsSegmentRow) {
         let mine = seg.track == "mic";
-        let words: Vec<String> = words(&seg.text).collect();
+        self.words.read(&seg.text);
+        let words = &self.words;
         let voice = if mine {
             &mut self.report.me
         } else {
@@ -432,15 +488,15 @@ impl StatsBuilder {
         voice.talk_ms += (seg.end_ms - seg.start_ms).max(0);
         voice.questions += seg.text.matches('?').count() as u64;
 
+        // One-word fillers are read off the word counts at the end.
         for filler in &mut self.report.fillers {
-            let n = match filler.phrase.split_once(' ') {
-                None => words.iter().filter(|w| *w == filler.phrase).count(),
-                Some((a, b)) => words.windows(2).filter(|p| p[0] == a && p[1] == b).count(),
-            } as u64;
-            if mine {
-                filler.me += n;
-            } else {
-                filler.others += n;
+            if let Some((a, b)) = filler.phrase.split_once(' ') {
+                let n = words.pairs(a, b);
+                if mine {
+                    filler.me += n;
+                } else {
+                    filler.others += n;
+                }
             }
         }
         let counts = if mine {
@@ -448,8 +504,8 @@ impl StatsBuilder {
         } else {
             &mut self.their_counts
         };
-        for word in words.into_iter().filter(|w| cloud_worthy(w)) {
-            *counts.entry(word).or_default() += 1;
+        for word in words.iter() {
+            count_word(counts, word);
         }
 
         // Turns: consecutive lines of one speaker, never across a pause
@@ -502,6 +558,12 @@ impl StatsBuilder {
 
     pub fn finish(mut self) -> StatsReport {
         self.close_turn();
+        for filler in &mut self.report.fillers {
+            if !filler.phrase.contains(' ') {
+                filler.me = self.my_counts.get(filler.phrase).copied().unwrap_or(0);
+                filler.others = self.their_counts.get(filler.phrase).copied().unwrap_or(0);
+            }
+        }
         self.report.my_words = top_words(self.my_counts, CLOUD_WORDS);
         self.report.their_words = top_words(self.their_counts, CLOUD_WORDS);
         self.report
@@ -534,7 +596,9 @@ mod tests {
 
     #[test]
     fn words_split_and_normalise() {
-        let got: Vec<String> = words("I\u{2019}m like, SO ready -- 'quoted' 42?").collect();
+        let mut words = Words::default();
+        words.read("I\u{2019}m like, SO ready -- 'quoted' 42?");
+        let got: Vec<&str> = words.iter().collect();
         assert_eq!(got, ["i'm", "like", "so", "ready", "quoted", "42"]);
         assert!(cloud_worthy("roadmap"));
         assert!(!cloud_worthy("the") && !cloud_worthy("2026") && !cloud_worthy("ok"));
@@ -646,5 +710,95 @@ mod tests {
             .collect();
         assert_eq!(names, [("Bob", 2, 600), ("Cara", 1, 500)]);
         assert_eq!(r.week_hours.iter().flatten().sum::<u32>(), 3);
+    }
+
+    /// 0.3.3's tokeniser and per-word counting, the reference for
+    /// [`StatsBuilder`]'s.
+    fn shipped_words(text: &str) -> Vec<String> {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '\u{2019}'))
+            .map(|w| w.trim_matches(|c| c == '\'' || c == '\u{2019}'))
+            .filter(|w| !w.is_empty())
+            .map(|w| w.replace('\u{2019}', "'").to_lowercase())
+            .collect()
+    }
+
+    #[test]
+    fn word_statistics_match_the_shipped_ones() {
+        const PIECES: [&str; 36] = [
+            "like",
+            "So",
+            "UM",
+            "uh",
+            "you",
+            "know",
+            "I",
+            "mean",
+            "kind",
+            "of",
+            "Sort",
+            "actually",
+            "basically",
+            "literally",
+            "the",
+            "don't",
+            "DON\u{2019}T",
+            "'quoted'",
+            "\u{2019}tis",
+            "roadmap",
+            "Roadmap",
+            "42",
+            "2026",
+            "a1",
+            "\u{c9}COLE",
+            "\u{39f}\u{394}\u{39f}\u{3a3}",
+            "\u{130}stanbul",
+            "\u{65e5}\u{672c}\u{8a9e}",
+            "stra\u{df}e",
+            "''",
+            "\u{2019}",
+            "?",
+            "--",
+            "uh-huh",
+            "ok",
+            "\u{1f600}",
+        ];
+        const GAPS: [&str; 6] = [" ", " ", " ", ", ", "? ", "\u{a0}"];
+        let mut state = 7u64;
+        let mut below = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) as usize % n
+        };
+        let mut b = StatsBuilder::new(&[], &[]);
+        let mut words = [0u64; 2];
+        let mut fillers = [[0u64; 2]; FILLERS.len()];
+        let mut clouds: [HashMap<String, u64>; 2] = Default::default();
+        for i in 0..4_000i64 {
+            let text: String = (0..below(14))
+                .flat_map(|_| [PIECES[below(PIECES.len())], GAPS[below(GAPS.len())]])
+                .collect();
+            let side = below(2);
+            b.add(&seg(1, ["mic", "loopback"][side], Some(1), i, i + 1, &text));
+            let line = shipped_words(&text);
+            words[side] += line.len() as u64;
+            for (count, phrase) in fillers.iter_mut().zip(FILLERS) {
+                count[side] += match phrase.split_once(' ') {
+                    None => line.iter().filter(|w| *w == phrase).count(),
+                    Some((a, b)) => line.windows(2).filter(|p| p[0] == a && p[1] == b).count(),
+                } as u64;
+            }
+            for word in line.into_iter().filter(|w| cloud_worthy(w)) {
+                *clouds[side].entry(word).or_default() += 1;
+            }
+        }
+        let r = b.finish();
+        assert_eq!([r.me.words, r.others.words], words);
+        let got: Vec<[u64; 2]> = r.fillers.iter().map(|f| [f.me, f.others]).collect();
+        assert_eq!(got, fillers);
+        assert!(got.iter().flatten().all(|&n| n > 0));
+        let [mine, theirs] = clouds;
+        assert_eq!(r.my_words, top_words(mine, CLOUD_WORDS));
+        assert_eq!(r.their_words, top_words(theirs, CLOUD_WORDS));
     }
 }

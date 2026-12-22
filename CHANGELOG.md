@@ -20,6 +20,9 @@ still evolve quickly.
   NVIDIA GPU: telling speakers apart and matching voices now run on the
   GPU, and the audio is archived while the transcript is made instead of
   after it. Without a usable GPU both still run on the CPU.
+- People, Stats, Review speakers and deleting a meeting stay quick in very
+  large archives. The first launch after updating adds a database index,
+  which takes a moment on a large archive.
 
 ### Fixed
 

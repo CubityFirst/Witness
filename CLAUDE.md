@@ -150,6 +150,9 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
 - `segments(id, meeting_id, speaker_id, track, start_ms, end_ms, text)` +
   external-content FTS5 (`segments_fts`, porter unicode61).
 - `bookmarks(id, meeting_id, at_ms, note)`.
+- `idx_segments_speaker(speaker_id, start_ms, end_ms)` is created on open,
+  outside the versioned migrations: it changes no result, and older schema-7
+  builds open and maintain it.
 
 ## Design decisions (and why)
 
