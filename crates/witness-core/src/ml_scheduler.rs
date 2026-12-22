@@ -6,9 +6,30 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 #[derive(Default)]
 struct State {
-    active: bool,
+    batch: bool,
+    live: bool,
+    /// Batch model loads in progress; they may overlap `batch`.
+    loads: usize,
     live_waiters: usize,
     live_sessions: usize,
+}
+
+impl State {
+    fn blocks(&self, kind: Kind) -> bool {
+        let live_first = self.live || self.live_waiters > 0 || self.live_sessions > 0;
+        match kind {
+            Kind::Live => self.live || self.batch || self.loads > 0,
+            Kind::Batch => self.batch || live_first,
+            Kind::Load => live_first,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Live,
+    Batch,
+    Load,
 }
 
 pub struct Scheduler {
@@ -24,19 +45,26 @@ impl Scheduler {
         }
     }
 
-    fn acquire(&self, live: bool) -> Permit<'_> {
+    fn acquire(&self, kind: Kind) -> Permit<'_> {
         let mut state = self.state.lock().unwrap();
-        if live {
+        if kind == Kind::Live {
             state.live_waiters += 1;
         }
-        while state.active || (!live && (state.live_waiters > 0 || state.live_sessions > 0)) {
+        while state.blocks(kind) {
             state = self.available.wait(state).unwrap();
         }
-        if live {
-            state.live_waiters -= 1;
+        match kind {
+            Kind::Live => {
+                state.live_waiters -= 1;
+                state.live = true;
+            }
+            Kind::Batch => state.batch = true,
+            Kind::Load => state.loads += 1,
         }
-        state.active = true;
-        Permit { scheduler: self }
+        Permit {
+            scheduler: self,
+            kind,
+        }
     }
 
     fn begin_live_session(&self) -> LiveSession<'_> {
@@ -49,12 +77,17 @@ impl Scheduler {
 
 pub struct Permit<'a> {
     scheduler: &'a Scheduler,
+    kind: Kind,
 }
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
         let mut state = self.scheduler.state.lock().unwrap();
-        state.active = false;
+        match self.kind {
+            Kind::Live => state.live = false,
+            Kind::Batch => state.batch = false,
+            Kind::Load => state.loads -= 1,
+        }
         self.scheduler.available.notify_all();
     }
 }
@@ -77,11 +110,17 @@ fn scheduler() -> &'static Scheduler {
 }
 
 pub fn batch() -> Permit<'static> {
-    scheduler().acquire(false)
+    scheduler().acquire(Kind::Batch)
+}
+
+/// For loading a model a batch job needs later: may overlap batch inference,
+/// but like it never runs beside live work.
+pub fn batch_load() -> Permit<'static> {
+    scheduler().acquire(Kind::Load)
 }
 
 pub fn live() -> Permit<'static> {
-    scheduler().acquire(true)
+    scheduler().acquire(Kind::Live)
 }
 
 /// Hold for the lifetime of a live-caption worker. Batch jobs pause between
@@ -99,14 +138,14 @@ mod tests {
     #[test]
     fn live_waiter_gets_the_next_slot_before_batch() {
         let scheduler = Scheduler::new();
-        let first = scheduler.acquire(false);
+        let first = scheduler.acquire(Kind::Batch);
         let (tx, rx) = mpsc::channel();
 
         std::thread::scope(|scope| {
             let live_tx = tx.clone();
             let live_scheduler = &scheduler;
             scope.spawn(move || {
-                let _permit = live_scheduler.acquire(true);
+                let _permit = live_scheduler.acquire(Kind::Live);
                 live_tx.send("live").unwrap();
                 std::thread::sleep(Duration::from_millis(20));
             });
@@ -123,13 +162,47 @@ mod tests {
             let batch_tx = tx.clone();
             let batch_scheduler = &scheduler;
             scope.spawn(move || {
-                let _permit = batch_scheduler.acquire(false);
+                let _permit = batch_scheduler.acquire(Kind::Batch);
                 batch_tx.send("batch").unwrap();
             });
 
             drop(first);
             assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "live");
             assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "batch");
+        });
+    }
+
+    #[test]
+    fn model_loads_overlap_batch_but_not_live_work() {
+        let scheduler = Scheduler::new();
+        let batch = scheduler.acquire(Kind::Batch);
+        let load = scheduler.acquire(Kind::Load); // must not block
+        drop(batch);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let live_scheduler = &scheduler;
+            let live_tx = tx.clone();
+            scope.spawn(move || {
+                let _session = live_scheduler.begin_live_session();
+                let permit = live_scheduler.acquire(Kind::Live);
+                live_tx.send("live").unwrap();
+                std::thread::sleep(Duration::from_millis(30));
+                drop(permit);
+                live_tx.send("session over").unwrap();
+            });
+            // Live inference waits for a load that is already running…
+            assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+            drop(load);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "live");
+            // …and a new load waits for the whole live session.
+            let load_scheduler = &scheduler;
+            scope.spawn(move || {
+                let _permit = load_scheduler.acquire(Kind::Load);
+                tx.send("load").unwrap();
+            });
+            let next = || rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(next(), "session over");
+            assert_eq!(next(), "load");
         });
     }
 
@@ -141,7 +214,7 @@ mod tests {
         std::thread::scope(|scope| {
             let batch_scheduler = &scheduler;
             scope.spawn(move || {
-                let _permit = batch_scheduler.acquire(false);
+                let _permit = batch_scheduler.acquire(Kind::Batch);
                 tx.send(()).unwrap();
             });
             assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());

@@ -7,8 +7,11 @@ use crate::settings::{Engine, Settings};
 use crate::{asr, diarize, encoder, ml_scheduler, models, resample, speaker_id, vad};
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct Job {
@@ -26,6 +29,9 @@ pub enum PipelineEvent {
         stage: &'static str,
         pct: f32,
     },
+    /// The archive is stored, so the audio is playable; the transcript may
+    /// still be on its way.
+    Archived,
     /// `rtf` = audio seconds per wall-clock second of transcription (a low
     /// number on a GPU box usually means the CUDA EP silently fell back to
     /// CPU — surfaced so that failure mode is visible).
@@ -116,7 +122,7 @@ fn persisted_job(job: &crate::db::PersistedPipelineJob) -> Job {
 pub fn spawn(
     db: Arc<Db>,
     settings: Arc<Mutex<Settings>>,
-    on_event: impl Fn(PipelineEvent) + Send + 'static,
+    on_event: impl Fn(PipelineEvent) + Send + Sync + 'static,
 ) -> Pipeline {
     let (wake, rx): (Sender<()>, Receiver<()>) = crossbeam_channel::bounded(1);
     let current = Arc::new(Mutex::new(None));
@@ -160,6 +166,7 @@ pub fn spawn(
                             PipelineEvent::Complete { .. } | PipelineEvent::Failed { .. } => {
                                 *progress_worker.lock().unwrap() = None;
                             }
+                            PipelineEvent::Archived => {}
                         }
                         on_event(event);
                     };
@@ -168,6 +175,7 @@ pub fn spawn(
                         &settings,
                         &job,
                         saved.revision,
+                        asr::create_engine,
                         &emit,
                     );
                     *current_worker.lock().unwrap() = None;
@@ -250,8 +258,8 @@ pub fn spawn(
     }
 }
 
-fn load_wav_16k(path: &PathBuf) -> Result<(Vec<f32>, f32)> {
-    let mut reader =
+fn load_wav_16k(path: &Path) -> Result<Vec<f32>> {
+    let reader =
         hound::WavReader::open(path).with_context(|| format!("opening {}", path.display()))?;
     let spec = reader.spec();
     anyhow::ensure!(spec.channels == 1, "{} is not mono", path.display());
@@ -260,20 +268,32 @@ fn load_wav_16k(path: &PathBuf) -> Result<(Vec<f32>, f32)> {
         "{} is not 16-bit PCM",
         path.display()
     );
-    let audio_secs = reader.duration() as f32 / spec.sample_rate as f32;
     let mut resampler = resample::StreamResampler::new(spec.sample_rate, 16_000)?;
-    let mut input = Vec::with_capacity(16_384);
-    let mut output = Vec::with_capacity((audio_secs * 16_000.0) as usize);
-    for sample in reader.samples::<i16>() {
-        input.push(sample? as f32 / 32768.0);
-        if input.len() == input.capacity() {
-            output.append(&mut resampler.push(&input)?);
-            input.clear();
-        }
+    let frames = reader.duration() as u64;
+    // `finish` runs past the exact length by up to two resampler blocks; a
+    // Vec that has to grow for them doubles, gigabytes on long recordings.
+    let expected = (frames * 16_000).div_ceil(spec.sample_rate as u64) + 2048;
+    let mut output = Vec::with_capacity(expected as usize);
+    // hound only decodes sample by sample; the data chunk is plain PCM.
+    let mut pcm = reader.into_inner();
+    let mut bytes = vec![0u8; 32_768];
+    let mut input = Vec::with_capacity(bytes.len() / 2);
+    let mut left = frames as usize * 2;
+    while left > 0 {
+        let block = &mut bytes[..left.min(32_768)];
+        pcm.read_exact(block)
+            .with_context(|| format!("reading {}", path.display()))?;
+        input.clear();
+        input.extend(
+            block
+                .chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
+        );
+        output.append(&mut resampler.push(&input)?);
+        left -= block.len();
     }
-    output.append(&mut resampler.push(&input)?);
     output.append(&mut resampler.finish()?);
-    Ok((output, audio_secs))
+    Ok(output)
 }
 
 fn transcribe_chunks(
@@ -287,25 +307,26 @@ fn transcribe_chunks(
 ) -> Result<Vec<asr::AsrSegment>> {
     let total_ms = vad::total_ms(chunks).max(1);
     let mut done_ms = 0u64;
-    let mut segments = Vec::new();
-    for chunk in chunks {
-        let samples = chunk.samples(track);
-        let transcribed = {
+    // Shortest first: CUDA plans its convolutions anew whenever the input
+    // length differs from the previous call's, and equal lengths are common.
+    let mut order: Vec<usize> = (0..chunks.len()).collect();
+    order.sort_by_key(|&i| chunks[i].len());
+    let mut by_chunk = vec![Vec::new(); chunks.len()];
+    for i in order {
+        let samples = chunks[i].samples(track);
+        let mut transcribed = {
             let _permit = ml_scheduler::batch();
-            engine.transcribe(samples, chunk.start_ms)?
+            engine.transcribe(samples, chunks[i].start_ms)?
         };
-        segments.extend(
-            transcribed
-                .into_iter()
-                .filter(|segment| !asr::is_junk_text_with(&segment.text, junk_phrases)),
-        );
+        transcribed.retain(|segment| !asr::is_junk_text_with(&segment.text, junk_phrases));
+        by_chunk[i] = transcribed;
         done_ms += samples.len() as u64 / 16;
         progress(
             "asr",
             progress_base + progress_span * done_ms as f32 / total_ms as f32,
         );
     }
-    Ok(segments)
+    Ok(by_chunk.into_iter().flatten().collect())
 }
 
 fn extend_capped(output: &mut Vec<f32>, input: &[f32], max_samples: usize) {
@@ -313,12 +334,131 @@ fn extend_capped(output: &mut Vec<f32>, input: &[f32], max_samples: usize) {
     output.extend_from_slice(&input[..input.len().min(remaining)]);
 }
 
+/// Wall time per stage of one job, for the log. Stages overlap, so they add
+/// up to more than the job took.
+struct Stages {
+    started: Instant,
+    times: Mutex<Vec<(&'static str, f32)>>,
+}
+
+impl Stages {
+    fn new() -> Stages {
+        Stages {
+            started: Instant::now(),
+            times: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn time<T>(&self, stage: &'static str, work: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let out = work();
+        let secs = started.elapsed().as_secs_f32();
+        self.times.lock().unwrap().push((stage, secs));
+        out
+    }
+
+    fn summary(&self) -> String {
+        let times = self.times.lock().unwrap();
+        let stages: Vec<String> = times.iter().map(|(s, t)| format!("{s} {t:.1}s")).collect();
+        format!(
+            "{:.1}s total ({})",
+            self.started.elapsed().as_secs_f32(),
+            stages.join(", ")
+        )
+    }
+}
+
+fn join<T>(handle: std::thread::ScopedJoinHandle<'_, Result<T>>, what: &str) -> Result<T> {
+    handle
+        .join()
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("{what} panicked")))
+}
+
+/// Recordings up to this long hold both 16 kHz tracks in memory at once (up
+/// to ~900 MB) so the loopback track is prepared while the mic is transcribed.
+const PARALLEL_TRACKS_MAX_SECS: f32 = 2.0 * 3600.0;
+
+/// Free video memory needed to load the diarizer and the voice-print model
+/// (under 1.5 GB) beside Parakeet (about 3.5 GB). With less they load after
+/// Parakeet is dropped.
+const OVERLAP_VIDEO_MEMORY: u64 = 6 << 30;
+
+/// Extra room needed when live captions are on: the next call loads its own
+/// Parakeet while a paused job still holds its models.
+const LIVE_VIDEO_MEMORY: u64 = 4 << 30;
+
+/// Where a job's two tracks come from.
+enum Source {
+    Wavs(PathBuf, PathBuf),
+    Archive(PathBuf),
+}
+
+struct Track {
+    samples: Vec<f32>,
+    chunks: Vec<vad::SpeechChunk>,
+}
+
+impl Source {
+    fn prepare(&self, track: encoder::ArchiveTrack) -> Result<Track> {
+        let samples = match (self, track) {
+            (Source::Wavs(mic, _), encoder::ArchiveTrack::Mic) => load_wav_16k(mic)?,
+            (Source::Wavs(_, lop), encoder::ArchiveTrack::Loopback) => load_wav_16k(lop)?,
+            (Source::Archive(path), track) => encoder::decode_opus_track_16k(path, track)?,
+        };
+        let chunks = vad::chunk_speech(&samples);
+        Ok(Track { samples, chunks })
+    }
+}
+
+/// The models that work out who is speaking on the loopback track.
+#[derive(Default)]
+struct VoiceModels {
+    diarizer: Option<diarize::Diarizer>,
+    embedder: Option<speaker_id::Embedder>,
+}
+
+impl VoiceModels {
+    fn load(models_dir: &Path, cuda: bool) -> Result<VoiceModels> {
+        let diarizer = if models::sortformer_path(models_dir).is_some() {
+            Some(diarize::Diarizer::load(models_dir, cuda)?)
+        } else {
+            log::warn!("Diarization model missing — labelling all remote speech S1");
+            None
+        };
+        let embedder = if models::speaker_id_path(models_dir).is_some() {
+            let _permit = ml_scheduler::batch_load();
+            speaker_id::Embedder::new(models_dir, cuda)
+                .map_err(|e| log::warn!("speaker-ID model unavailable: {e:#}"))
+                .ok()
+        } else {
+            None
+        };
+        Ok(VoiceModels { diarizer, embedder })
+    }
+}
+
+type CreateEngine = fn(Engine, &Path) -> Result<Box<dyn asr::AsrEngine>>;
+
+/// What a job needs from the settings, read once at its start.
+struct JobConfig {
+    models_dir: PathBuf,
+    engine: Engine,
+    create_engine: CreateEngine,
+    threshold: f32,
+    junk_phrases: Vec<String>,
+    live_captions: bool,
+}
+
+/// One job: transcript (if requested) and archive side by side, then the WAV
+/// cleanup. Either side failing fails the job without undoing the other, and
+/// a retry repeats only what is missing.
 fn process(
     db: &Db,
     settings: &Mutex<Settings>,
     job: &Job,
     revision: i64,
-    on_event: &impl Fn(PipelineEvent),
+    create_engine: CreateEngine,
+    on_event: &(impl Fn(PipelineEvent) + Sync),
 ) -> Result<Option<f32>> {
     let meeting_id = job.meeting_id;
     let progress = |stage: &'static str, pct: f32| {
@@ -333,330 +473,403 @@ fn process(
         .get_meeting(meeting_id)?
         .with_context(|| format!("meeting {meeting_id} not in database"))?;
 
-    let (rec_dir, audio_dir, models_dir, default_engine, bitrate, threshold, junk_phrases) = {
+    let (rec_dir, audio_dir, bitrate, config) = {
         let s = settings.lock().unwrap();
         (
             s.rec_tmp_dir(),
             s.audio_dir(),
-            s.models_dir(),
-            s.engine,
             s.opus_bitrate_kbps,
-            s.speaker_match_threshold,
-            s.junk_phrases.clone(),
+            JobConfig {
+                models_dir: s.models_dir(),
+                engine: job.engine.unwrap_or(s.engine),
+                create_engine,
+                threshold: s.speaker_match_threshold,
+                junk_phrases: s.junk_phrases.clone(),
+                live_captions: s.live_transcribe,
+            },
         )
     };
-    let mut rtf: Option<f32> = None;
     let (mic_wav, loop_wav, meta_path) = crate::recorder::wav_paths(&rec_dir, meeting_id);
-
     let have_wavs = mic_wav.exists() && loop_wav.exists();
+    let source = if have_wavs {
+        Source::Wavs(mic_wav.clone(), loop_wav.clone())
+    } else if let Some(relative) = &meeting.audio_path {
+        Source::Archive(
+            crate::service::library::safe_archive_path(&audio_dir, relative)
+                .map_err(anyhow::Error::msg)?,
+        )
+    } else if job.transcribe {
+        bail!("no source audio for meeting {meeting_id}");
+    } else {
+        bail!("cannot encode: WAV files missing");
+    };
 
+    let stages = Stages::new();
     if job.transcribe {
         db.set_status(meeting_id, "processing")?;
-        let engine_kind = job.engine.unwrap_or(default_engine);
-        let work_started = std::time::Instant::now();
-
-        // ---- source audio + resampling ----
-        // Raw recordings are loaded and downsampled one track at a time so a
-        // long meeting never holds both 48 kHz WAVs and both 16 kHz copies in
-        // memory simultaneously. Encode-only jobs do not load audio at all.
-        progress("vad", 0.0);
-        let archive_path = if have_wavs {
-            None
-        } else if let Some(relative) = &meeting.audio_path {
-            let path = crate::service::library::safe_archive_path(&audio_dir, relative)
-                .map_err(anyhow::Error::msg)?;
-            if !path.exists() {
-                bail!(
-                    "no source audio: WAVs cleaned up and {} missing",
-                    path.display()
-                );
-            }
-            Some(path)
-        } else {
-            bail!("no source audio for meeting {meeting_id}");
-        };
-        let (mic_16k, audio_secs) = if have_wavs {
-            load_wav_16k(&mic_wav)?
-        } else {
-            let samples = encoder::decode_opus_track_16k(
-                archive_path.as_ref().unwrap(),
-                encoder::ArchiveTrack::Mic,
-            )?;
-            let seconds = samples.len() as f32 / 16_000.0;
-            (samples, seconds)
-        };
-
-        // ---- VAD ----
-        let mic_chunks = vad::chunk_speech(&mic_16k);
-        progress("vad", 0.5);
-        let mic_kept_ms = vad::total_ms(&mic_chunks);
-
-        // ---- ASR (both tracks) ----
-        progress("asr", 0.0);
-        if engine_kind == Engine::Parakeet {
-            // Repair/flag CUDA library resolution before ort can silently
-            // fall back to CPU; the warning lands next to this job's rtf line.
-            crate::gpu::preflight();
-        }
-        let (mic_segments, loop_segments, loop_16k, loop_chunks, loop_kept_ms) = {
-            let mut engine = {
-                let _permit = ml_scheduler::batch();
-                asr::create_engine(engine_kind, &models_dir)?
+    }
+    // Until then the job's progress is the transcription's.
+    let transcription_over = AtomicBool::new(!job.transcribe);
+    let (transcribed, archived) = std::thread::scope(|scope| {
+        // ---- Opus archive (idempotent: skipped when already encoded) ----
+        let archive = meeting.audio_path.is_none().then(|| {
+            let encode = || {
+                let encode_progress = |p| {
+                    if transcription_over.load(Ordering::Relaxed) {
+                        progress("encode", p);
+                    }
+                };
+                encode_progress(0.0);
+                let file_name = format!("{meeting_id}.opus");
+                stages.time("encode", || {
+                    encoder::encode_opus(
+                        &mic_wav,
+                        &loop_wav,
+                        &audio_dir.join(&file_name),
+                        bitrate,
+                        encode_progress,
+                    )
+                })?;
+                db.set_audio_path(meeting_id, &file_name)?;
+                on_event(PipelineEvent::Archived);
+                Ok(())
             };
-            let mic_segments = transcribe_chunks(
-                engine.as_mut(),
-                &mic_16k,
-                &mic_chunks,
-                0.0,
-                0.5,
-                &junk_phrases,
-                &progress,
-            )?;
-            drop(mic_chunks);
-            drop(mic_16k);
-
-            let loop_16k = if have_wavs {
-                load_wav_16k(&loop_wav)?.0
-            } else {
-                encoder::decode_opus_track_16k(
-                    archive_path.as_ref().unwrap(),
-                    encoder::ArchiveTrack::Loopback,
-                )?
-            };
-            let loop_chunks = vad::chunk_speech(&loop_16k);
-            progress("vad", 1.0);
-            let loop_kept_ms = vad::total_ms(&loop_chunks);
-            let loop_segments = transcribe_chunks(
-                engine.as_mut(),
-                &loop_16k,
-                &loop_chunks,
-                0.5,
-                0.5,
-                &junk_phrases,
-                &progress,
-            )?;
-            (
-                mic_segments,
-                loop_segments,
-                loop_16k,
-                loop_chunks,
-                loop_kept_ms,
+            scope.spawn(encode)
+        });
+        let transcribed = if job.transcribe {
+            transcribe(
+                db, &config, &source, meeting_id, revision, &stages, &progress,
             )
-        }; // engine dropped here → VRAM freed before diarization
-        log::info!(
-            "meeting {meeting_id}: VAD kept {:.1}s mic / {:.1}s loopback of {:.1}s",
-            mic_kept_ms as f64 / 1000.0,
-            loop_kept_ms as f64 / 1000.0,
-            audio_secs
-        );
-
-        // ---- diarization (loopback only; graceful without the model) ----
-        progress("diarize", 0.0);
-        let diar = if loop_segments.is_empty() {
-            Vec::new()
-        } else if models::sortformer_path(&models_dir).is_some() {
-            diarize::diarize(&models_dir, &loop_16k, |p| progress("diarize", p))?
+            .map(Some)
         } else {
-            log::warn!("Diarization model missing — labelling all remote speech S1");
-            Vec::new()
+            Ok(None)
         };
-
-        // ---- merge segments ----
-        let mut seen = [false; diarize::MAX_SPEAKERS];
-        let mut segments: Vec<NewSegment> = Vec::new();
-        for seg in &mic_segments {
-            segments.push(NewSegment {
-                speaker_label: Some("me".into()),
-                track: "mic".into(),
-                start_ms: seg.start_ms as i64,
-                end_ms: seg.end_ms as i64,
-                text: seg.text.clone(),
-            });
+        transcription_over.store(true, Ordering::Relaxed);
+        let archived = archive.map_or(Ok(()), |handle| join(handle, "archiving"));
+        (transcribed, archived)
+    });
+    log::info!("meeting {meeting_id}: {}", stages.summary());
+    let rtf = match (transcribed, archived) {
+        (Ok(rtf), Ok(())) => rtf,
+        (Err(error), Err(archive_error)) => {
+            log::error!("meeting {meeting_id}: archiving failed too: {archive_error:#}");
+            return Err(error);
         }
-        for seg in &loop_segments {
-            let spk = diarize::assign_speaker(&diar, seg.start_ms, seg.end_ms).unwrap_or(0);
-            let spk = spk.min(diarize::MAX_SPEAKERS - 1);
-            seen[spk] = true;
-            segments.push(NewSegment {
-                speaker_label: Some(format!("S{}", spk + 1)),
-                track: "loopback".into(),
-                start_ms: seg.start_ms as i64,
-                end_ms: seg.end_ms as i64,
-                text: seg.text.clone(),
-            });
-        }
-        segments.sort_by_key(|s| (s.start_ms, s.end_ms));
-
-        // ---- voice prints & auto-labeling ----
-        // Gather each remote speaker's audio (from diarization when present,
-        // else everything the VAD kept — single-speaker fallback).
-        let max_samples = (speaker_id::MAX_SPEECH_SECONDS * 16_000.0) as usize;
-        let mut spk_audio: [Vec<f32>; diarize::MAX_SPEAKERS] = Default::default();
-        if !diar.is_empty() {
-            for d in &diar {
-                if d.speaker >= diarize::MAX_SPEAKERS || spk_audio[d.speaker].len() >= max_samples {
-                    continue;
-                }
-                let s = (d.start_ms as usize * 16).min(loop_16k.len());
-                let e = (d.end_ms as usize * 16).min(loop_16k.len());
-                if e > s {
-                    extend_capped(&mut spk_audio[d.speaker], &loop_16k[s..e], max_samples);
-                }
-            }
-        } else if seen[0] {
-            for chunk in &loop_chunks {
-                if spk_audio[0].len() >= max_samples {
-                    break;
-                }
-                extend_capped(&mut spk_audio[0], chunk.samples(&loop_16k), max_samples);
-            }
-        }
-
-        let mut speakers: Vec<NewSpeaker> = vec![NewSpeaker {
-            label: "me".into(),
-            display_name: "Me".into(),
-            embedding: None,
-            emb_seconds: 0.0,
-            person_id: None,
-            auto_labeled: false,
-        }];
-        let people = db.list_people()?;
-        let mut embedder: Option<speaker_id::Embedder> = None;
-        for (i, seen) in seen.iter().enumerate() {
-            if !*seen {
-                continue;
-            }
-            let secs = spk_audio[i].len() as f64 / 16_000.0;
-            let mut speaker = NewSpeaker {
-                label: format!("S{}", i + 1),
-                display_name: format!("Speaker {}", i + 1),
-                embedding: None,
-                emb_seconds: secs,
-                person_id: None,
-                auto_labeled: false,
-            };
-            if secs >= speaker_id::MIN_SPEECH_SECONDS
-                && models::speaker_id_path(&models_dir).is_some()
-            {
-                if embedder.is_none() {
-                    let created = {
-                        let _permit = ml_scheduler::batch();
-                        speaker_id::Embedder::new(&models_dir)
-                    };
-                    match created {
-                        Ok(e) => embedder = Some(e),
-                        Err(e) => log::warn!("speaker-ID model unavailable: {e:#}"),
-                    }
-                }
-                if let Some(emb) = embedder.as_mut() {
-                    let embedded = {
-                        let _permit = ml_scheduler::batch();
-                        emb.embed(&spk_audio[i])
-                    };
-                    match embedded {
-                        Ok(embedding) => {
-                            if let Some((pid, name, sim)) =
-                                speaker_id::best_match(&people, &embedding, threshold)
-                            {
-                                log::info!(
-                                    "meeting {meeting_id}: auto-labeled {} as person {pid} (cosine {:.2})",
-                                    speaker.label,
-                                    sim
-                                );
-                                speaker.display_name = name;
-                                speaker.person_id = Some(pid);
-                                speaker.auto_labeled = true;
-                            }
-                            speaker.embedding = Some(embedding);
-                        }
-                        Err(e) => log::warn!("voice print for {} failed: {e:#}", speaker.label),
-                    }
-                }
-            }
-            speakers.push(speaker);
-        }
-        drop(embedder);
-
-        // Retranscribing must not lose names the user set by hand: carry
-        // manual labels (and their person links) forward by label.
-        for old in db.get_speakers(meeting_id)? {
-            if old.auto_labeled {
-                continue; // auto labels may be re-derived freely
-            }
-            let default_name = if old.label == "me" {
-                "Me".to_string()
-            } else {
-                old.label
-                    .strip_prefix('S')
-                    .map(|n| format!("Speaker {n}"))
-                    .unwrap_or_else(|| old.label.clone())
-            };
-            if old.display_name == default_name && old.person_id.is_none() {
-                continue; // never customized
-            }
-            if let Some(new) = speakers.iter_mut().find(|s| s.label == old.label) {
-                new.display_name = old.display_name.clone();
-                new.person_id = old.person_id;
-                new.auto_labeled = false;
-            }
-        }
-
-        db.replace_transcript(meeting_id, &speakers, &segments, &engine_kind.to_string())?;
-        // Transcript and archive are separate durable phases. If encoding or
-        // cleanup fails from here on, the retry must not repeat expensive ASR.
-        db.mark_pipeline_transcription_complete(meeting_id, revision)?;
-        let wall = work_started.elapsed().as_secs_f32().max(0.001);
-        rtf = Some(audio_secs / wall);
-        log::info!(
-            "meeting {meeting_id}: transcribed {audio_secs:.0}s of audio in {wall:.1}s ({:.1}x realtime)",
-            audio_secs / wall
-        );
-    }
-
-    // ---- Opus archive (idempotent: skipped when already encoded) ----
-    if meeting.audio_path.is_none() {
-        if !have_wavs {
-            bail!("cannot encode: WAV files missing");
-        }
-        progress("encode", 0.0);
-        let file_name = format!("{meeting_id}.opus");
-        let out_path = audio_dir.join(&file_name);
-        encoder::encode_opus(&mic_wav, &loop_wav, &out_path, bitrate, |p| {
-            progress("encode", p)
-        })?;
-        db.set_audio_path(meeting_id, &file_name)?;
-    }
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+    };
 
     // WAVs are only removed once transcript (if requested) and Opus both exist.
-    if have_wavs {
-        let transcribed_ok = !job.transcribe
-            || db
-                .get_meeting(meeting_id)?
-                .map(|m| m.status == "transcribed")
-                .unwrap_or(false);
-        if transcribed_ok {
-            let mut cleanup_errors = Vec::new();
-            for path in [&mic_wav, &loop_wav, &meta_path] {
-                if let Err(error) = std::fs::remove_file(path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        cleanup_errors.push(format!("{}: {error}", path.display()));
-                    }
+    let stored = !job.transcribe
+        || db
+            .get_meeting(meeting_id)?
+            .is_some_and(|m| m.status == "transcribed");
+    if have_wavs && stored {
+        let mut cleanup_errors = Vec::new();
+        for path in [&mic_wav, &loop_wav, &meta_path] {
+            if let Err(error) = std::fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    cleanup_errors.push(format!("{}: {error}", path.display()));
                 }
             }
-            if !cleanup_errors.is_empty() {
-                bail!(
-                    "archive committed but raw recording cleanup failed: {}",
-                    cleanup_errors.join("; ")
-                );
-            }
+        }
+        if !cleanup_errors.is_empty() {
+            bail!(
+                "archive committed but raw recording cleanup failed: {}",
+                cleanup_errors.join("; ")
+            );
         }
     }
     Ok(rtf)
 }
 
+/// Transcribe, diarize and store; returns the realtime factor.
+fn transcribe(
+    db: &Db,
+    config: &JobConfig,
+    source: &Source,
+    meeting_id: i64,
+    revision: i64,
+    stages: &Stages,
+    progress: &(impl Fn(&'static str, f32) + Sync),
+) -> Result<f32> {
+    use encoder::ArchiveTrack::{Loopback, Mic};
+    let JobConfig {
+        models_dir,
+        engine: engine_kind,
+        threshold,
+        junk_phrases,
+        ..
+    } = config;
+    let work_started = Instant::now();
+    if let Source::Archive(path) = source {
+        if !path.exists() {
+            bail!(
+                "no source audio: WAVs cleaned up and {} missing",
+                path.display()
+            );
+        }
+    }
+    progress("vad", 0.0);
+
+    // Repair/flag CUDA library resolution before ort can silently fall back
+    // to CPU; the warning lands next to this job's rtf line. Before any
+    // thread of this job starts, since it may change PATH.
+    let cuda = crate::gpu::preflight().ready();
+    let needed = if config.live_captions {
+        OVERLAP_VIDEO_MEMORY + LIVE_VIDEO_MEMORY
+    } else {
+        OVERLAP_VIDEO_MEMORY
+    };
+    let overlap_models =
+        !cuda || crate::gpu::free_video_memory().is_some_and(|free| free >= needed);
+
+    let (audio_secs, mic_kept_ms, mic_segments, loop_segments, loopback, voices) =
+        std::thread::scope(|scope| {
+            // Model loads are seconds of single-threaded setup inside ONNX
+            // Runtime, so they run beside the work that doesn't need them.
+            let engine = scope.spawn(|| {
+                stages.time("load ASR", || {
+                    let _permit = ml_scheduler::batch();
+                    (config.create_engine)(*engine_kind, models_dir)
+                })
+            });
+            let (loopback_tx, loopback_rx) = crossbeam_channel::bounded(1);
+            let prepare_loopback = move || {
+                let track = stages.time("prepare loopback", || source.prepare(Loopback));
+                let speech = track.as_ref().is_ok_and(|t| !t.chunks.is_empty());
+                let wanted = loopback_tx.send(track).is_ok();
+                if speech && wanted && overlap_models {
+                    stages
+                        .time("load voices", || VoiceModels::load(models_dir, cuda))
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            };
+
+            let mic = stages.time("prepare mic", || source.prepare(Mic))?;
+            progress("vad", 0.5);
+            let audio_secs = mic.samples.len() as f32 / 16_000.0;
+            let mic_kept_ms = vad::total_ms(&mic.chunks);
+            let (early, late) = if audio_secs <= PARALLEL_TRACKS_MAX_SECS {
+                (Some(scope.spawn(prepare_loopback)), None)
+            } else {
+                (None, Some(prepare_loopback))
+            };
+
+            let mut engine = join(engine, "loading the speech model")?;
+            progress("asr", 0.0);
+            let mic_segments = stages.time("ASR mic", || {
+                transcribe_chunks(
+                    engine.as_mut(),
+                    &mic.samples,
+                    &mic.chunks,
+                    0.0,
+                    0.5,
+                    junk_phrases,
+                    progress,
+                )
+            })?;
+            drop(mic);
+
+            let voices = early.or_else(|| late.map(|prepare| scope.spawn(prepare)));
+            let loopback = loopback_rx
+                .recv()
+                .context("preparing the loopback track panicked")??;
+            let loop_segments = stages.time("ASR loopback", || {
+                transcribe_chunks(
+                    engine.as_mut(),
+                    &loopback.samples,
+                    &loopback.chunks,
+                    0.5,
+                    0.5,
+                    junk_phrases,
+                    progress,
+                )
+            })?;
+            drop(engine); // VRAM freed before diarization
+            let voices = voices.map_or(Ok(None), |handle| join(handle, "loading voice models"));
+            anyhow::Ok((
+                audio_secs,
+                mic_kept_ms,
+                mic_segments,
+                loop_segments,
+                loopback,
+                voices,
+            ))
+        })?;
+    let Track {
+        samples: loop_16k,
+        chunks: loop_chunks,
+    } = loopback;
+    log::info!(
+        "meeting {meeting_id}: VAD kept {:.1}s mic / {:.1}s loopback of {:.1}s",
+        mic_kept_ms as f64 / 1000.0,
+        vad::total_ms(&loop_chunks) as f64 / 1000.0,
+        audio_secs
+    );
+
+    // ---- diarization (loopback only; graceful without the model) ----
+    progress("diarize", 0.0);
+    let VoiceModels {
+        diarizer,
+        mut embedder,
+    } = if loop_segments.is_empty() {
+        VoiceModels::default()
+    } else if let Some(voices) = voices? {
+        voices
+    } else {
+        stages.time("load voices", || VoiceModels::load(models_dir, cuda))?
+    };
+    let diar = match diarizer {
+        Some(diarizer) => stages.time("diarize", || {
+            diarizer.run(&loop_16k, |p| progress("diarize", p))
+        })?,
+        None => Vec::new(),
+    };
+
+    // ---- merge segments ----
+    let mut seen = [false; diarize::MAX_SPEAKERS];
+    let mut segments: Vec<NewSegment> = Vec::new();
+    for seg in &mic_segments {
+        segments.push(NewSegment {
+            speaker_label: Some("me".into()),
+            track: "mic".into(),
+            start_ms: seg.start_ms as i64,
+            end_ms: seg.end_ms as i64,
+            text: seg.text.clone(),
+        });
+    }
+    for seg in &loop_segments {
+        let spk = diarize::assign_speaker(&diar, seg.start_ms, seg.end_ms).unwrap_or(0);
+        let spk = spk.min(diarize::MAX_SPEAKERS - 1);
+        seen[spk] = true;
+        segments.push(NewSegment {
+            speaker_label: Some(format!("S{}", spk + 1)),
+            track: "loopback".into(),
+            start_ms: seg.start_ms as i64,
+            end_ms: seg.end_ms as i64,
+            text: seg.text.clone(),
+        });
+    }
+    segments.sort_by_key(|s| (s.start_ms, s.end_ms));
+
+    // ---- voice prints & auto-labeling ----
+    // Gather each remote speaker's audio (from diarization when present,
+    // else everything the VAD kept — single-speaker fallback).
+    let max_samples = (speaker_id::MAX_SPEECH_SECONDS * 16_000.0) as usize;
+    let mut spk_audio: [Vec<f32>; diarize::MAX_SPEAKERS] = Default::default();
+    if !diar.is_empty() {
+        for d in &diar {
+            if d.speaker >= diarize::MAX_SPEAKERS || spk_audio[d.speaker].len() >= max_samples {
+                continue;
+            }
+            let s = (d.start_ms as usize * 16).min(loop_16k.len());
+            let e = (d.end_ms as usize * 16).min(loop_16k.len());
+            if e > s {
+                extend_capped(&mut spk_audio[d.speaker], &loop_16k[s..e], max_samples);
+            }
+        }
+    } else if seen[0] {
+        for chunk in &loop_chunks {
+            if spk_audio[0].len() >= max_samples {
+                break;
+            }
+            extend_capped(&mut spk_audio[0], chunk.samples(&loop_16k), max_samples);
+        }
+    }
+
+    let mut speakers: Vec<NewSpeaker> = vec![NewSpeaker {
+        label: "me".into(),
+        display_name: "Me".into(),
+        embedding: None,
+        emb_seconds: 0.0,
+        person_id: None,
+        auto_labeled: false,
+    }];
+    let people = db.list_people()?;
+    for (i, seen) in seen.iter().enumerate() {
+        if !*seen {
+            continue;
+        }
+        let secs = spk_audio[i].len() as f64 / 16_000.0;
+        let mut speaker = NewSpeaker {
+            label: format!("S{}", i + 1),
+            display_name: format!("Speaker {}", i + 1),
+            embedding: None,
+            emb_seconds: secs,
+            person_id: None,
+            auto_labeled: false,
+        };
+        if secs >= speaker_id::MIN_SPEECH_SECONDS {
+            if let Some(emb) = embedder.as_mut() {
+                let embedded = stages.time("voice print", || {
+                    let _permit = ml_scheduler::batch();
+                    emb.embed(&spk_audio[i])
+                });
+                match embedded {
+                    Ok(embedding) => {
+                        if let Some((pid, name, sim)) =
+                            speaker_id::best_match(&people, &embedding, *threshold)
+                        {
+                            log::info!(
+                                "meeting {meeting_id}: auto-labeled {} as person {pid} (cosine {:.2})",
+                                speaker.label,
+                                sim
+                            );
+                            speaker.display_name = name;
+                            speaker.person_id = Some(pid);
+                            speaker.auto_labeled = true;
+                        }
+                        speaker.embedding = Some(embedding);
+                    }
+                    Err(e) => log::warn!("voice print for {} failed: {e:#}", speaker.label),
+                }
+            }
+        }
+        speakers.push(speaker);
+    }
+    drop(embedder);
+
+    // Retranscribing must not lose names the user set by hand: carry
+    // manual labels (and their person links) forward by label.
+    for old in db.get_speakers(meeting_id)? {
+        if old.auto_labeled {
+            continue; // auto labels may be re-derived freely
+        }
+        let default_name = if old.label == "me" {
+            "Me".to_string()
+        } else {
+            old.label
+                .strip_prefix('S')
+                .map(|n| format!("Speaker {n}"))
+                .unwrap_or_else(|| old.label.clone())
+        };
+        if old.display_name == default_name && old.person_id.is_none() {
+            continue; // never customized
+        }
+        if let Some(new) = speakers.iter_mut().find(|s| s.label == old.label) {
+            new.display_name = old.display_name.clone();
+            new.person_id = old.person_id;
+            new.auto_labeled = false;
+        }
+    }
+
+    db.replace_transcript(meeting_id, &speakers, &segments, &engine_kind.to_string())?;
+    // Transcript and archive are separate durable phases. If encoding or
+    // cleanup fails from here on, the retry must not repeat expensive ASR.
+    db.mark_pipeline_transcription_complete(meeting_id, revision)?;
+    let wall = work_started.elapsed().as_secs_f32().max(0.001);
+    log::info!(
+        "meeting {meeting_id}: transcribed {audio_secs:.0}s of audio in {wall:.1}s ({:.1}x realtime)",
+        audio_secs / wall
+    );
+    Ok(audio_secs / wall)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::extend_capped;
+    use super::*;
 
     #[test]
     fn speaker_audio_never_exceeds_exact_cap() {
@@ -666,5 +879,223 @@ mod tests {
         assert_eq!(&output[7..], &[2.0; 3]);
         extend_capped(&mut output, &[3.0; 5], 10);
         assert_eq!(output.len(), 10);
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(label: &str) -> TestDir {
+            let dir = std::env::temp_dir()
+                .join(format!("witness-pipeline-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("rec-tmp")).unwrap();
+            TestDir(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_wav(path: &Path, rate: u32, samples: impl Iterator<Item = i16>) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        samples.for_each(|s| writer.write_sample(s).unwrap());
+        writer.finalize().unwrap();
+    }
+
+    /// Echoes each call's chunk length; no model needed.
+    struct FakeEngine;
+
+    impl asr::AsrEngine for FakeEngine {
+        fn transcribe(&mut self, samples: &[f32], offset_ms: u64) -> Result<Vec<asr::AsrSegment>> {
+            Ok(vec![asr::AsrSegment {
+                start_ms: offset_ms,
+                end_ms: offset_ms + samples.len() as u64 / 16,
+                text: format!("chunk of {}", samples.len()),
+            }])
+        }
+    }
+
+    fn works(_: Engine, _: &Path) -> Result<Box<dyn asr::AsrEngine>> {
+        Ok(Box::new(FakeEngine))
+    }
+
+    fn fails(_: Engine, _: &Path) -> Result<Box<dyn asr::AsrEngine>> {
+        bail!("no engine")
+    }
+
+    #[test]
+    fn wav_loads_bit_exactly_into_one_reservation() {
+        let dir = TestDir::new("wav");
+        let path = dir.0.join("a.wav");
+        for (rate, len) in [
+            (48_000, 100_003),
+            (48_000, 0),
+            (44_100, 65_536),
+            (16_000, 9),
+        ] {
+            let noise = (0..len).map(|i: i32| (i.wrapping_mul(7_919) % 20_000) as i16);
+            write_wav(&path, rate, noise);
+            // The sample-by-sample path this replaced.
+            let input: Vec<f32> = hound::WavReader::open(&path)
+                .unwrap()
+                .samples::<i16>()
+                .map(|s| s.unwrap() as f32 / 32768.0)
+                .collect();
+            let mut resampler = resample::StreamResampler::new(rate, 16_000).unwrap();
+            let mut expected = resampler.push(&input).unwrap();
+            expected.extend(resampler.finish().unwrap());
+
+            let loaded = load_wav_16k(&path).unwrap();
+            assert!(loaded == expected, "{rate} Hz, {len} samples differ");
+            let reserved = (len as usize * 16_000).div_ceil(rate as usize) + 2048;
+            assert!(loaded.capacity() <= reserved, "the buffer was regrown");
+        }
+    }
+
+    #[test]
+    fn chunks_come_back_in_time_order_with_monotonic_progress() {
+        // Bursts of noise of different lengths, far enough apart to stay
+        // separate chunks: longest first, so length order reverses them.
+        let mut track = Vec::new();
+        let mut seed = 1u32;
+        for secs in [6, 4, 2] {
+            for i in 0..secs * 16_000 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = (seed >> 16) as f32 / 65_536.0 - 0.5;
+                // A voiced-sounding buzz: 120 Hz pulses at a syllable rate.
+                let t = i as f32 / 16_000.0;
+                let voiced = ((t * 120.0).fract() < 0.1) as u8 as f32;
+                let envelope = (t * 4.0 * std::f32::consts::PI).sin().abs();
+                track.push((voiced * 0.6 + noise * 0.05) * envelope);
+            }
+            track.extend(std::iter::repeat_n(0.0, 32_000));
+        }
+        let chunks = vad::chunk_speech(&track);
+        assert!(chunks.len() > 1, "test audio is not speech to the VAD");
+        let reported = Mutex::new(Vec::new());
+        let segments = transcribe_chunks(
+            &mut FakeEngine,
+            &track,
+            &chunks,
+            0.0,
+            1.0,
+            &[],
+            &|_, pct| reported.lock().unwrap().push(pct),
+        )
+        .unwrap();
+        let starts: Vec<u64> = segments.iter().map(|s| s.start_ms).collect();
+        let expected: Vec<u64> = chunks.iter().map(|c| c.start_ms).collect();
+        assert_eq!(starts, expected);
+        let reported = reported.into_inner().unwrap();
+        assert_eq!(reported.len(), chunks.len());
+        assert!(reported.is_sorted() && *reported.last().unwrap() == 1.0);
+    }
+
+    /// One recorded meeting in a scratch data dir.
+    struct Fixture {
+        dir: TestDir,
+        db: Db,
+        settings: Mutex<Settings>,
+        id: i64,
+    }
+
+    impl Fixture {
+        fn new(label: &str, wav_rate: u32) -> Fixture {
+            let dir = TestDir::new(label);
+            let db = Db::open(&dir.0.join("witness.db")).unwrap();
+            let id = db
+                .create_meeting("t", "2024-01-01T09:00:00+00:00", "auto")
+                .unwrap();
+            db.finish_recording(id, "2024-01-01T09:00:02+00:00", 2_000)
+                .unwrap();
+            let settings = Mutex::new(Settings {
+                data_dir: Some(dir.0.to_string_lossy().into_owned()),
+                ..Default::default()
+            });
+            let (mic, lop, _) = crate::recorder::wav_paths(&dir.0.join("rec-tmp"), id);
+            for path in [mic, lop] {
+                write_wav(&path, wav_rate, (0..wav_rate * 2).map(|i| (i % 300) as i16));
+            }
+            Fixture {
+                dir,
+                db,
+                settings,
+                id,
+            }
+        }
+
+        fn run(&self, transcribe: bool, engine: CreateEngine) -> (Result<Option<f32>>, usize) {
+            let job = Job {
+                meeting_id: self.id,
+                transcribe,
+                engine: None,
+            };
+            let archived = std::sync::atomic::AtomicUsize::new(0);
+            let on_event = |event| match event {
+                PipelineEvent::Archived => drop(archived.fetch_add(1, Ordering::Relaxed)),
+                PipelineEvent::Progress { .. } => {}
+                event => panic!("process() must not send {event:?}"),
+            };
+            let result = process(&self.db, &self.settings, &job, 1, engine, &on_event);
+            (result, archived.into_inner())
+        }
+
+        /// (status, archive registered and on disk, WAVs still there)
+        fn state(&self) -> (String, bool, bool) {
+            let meeting = self.db.get_meeting(self.id).unwrap().unwrap();
+            let on_disk = self.dir.0.join(format!("audio/{}.opus", self.id)).exists();
+            assert_eq!(meeting.audio_path.is_some(), on_disk);
+            let (mic, lop, _) = crate::recorder::wav_paths(&self.dir.0.join("rec-tmp"), self.id);
+            assert_eq!(mic.exists(), lop.exists());
+            (meeting.status, on_disk, mic.exists())
+        }
+    }
+
+    #[test]
+    fn a_finished_job_leaves_transcript_and_archive_only() {
+        let job = Fixture::new("ok", 48_000);
+        let (result, archived) = job.run(true, works);
+        assert!(result.unwrap().is_some());
+        assert_eq!(archived, 1);
+        assert_eq!(job.state(), ("transcribed".into(), true, false));
+    }
+
+    #[test]
+    fn a_failed_transcription_keeps_the_wavs_and_the_archive() {
+        let job = Fixture::new("asr-fails", 48_000);
+        assert!(job.run(true, fails).0.is_err());
+        assert_eq!(job.state(), ("processing".into(), true, true));
+        // The retry transcribes from the WAVs without encoding again.
+        let (result, archived) = job.run(true, works);
+        result.unwrap();
+        assert_eq!(archived, 0);
+        assert_eq!(job.state(), ("transcribed".into(), true, false));
+    }
+
+    #[test]
+    fn a_failed_archive_keeps_the_wavs_and_the_transcript() {
+        // The encoder refuses anything but 48 kHz; transcription doesn't.
+        let job = Fixture::new("encode-fails", 16_000);
+        assert!(job.run(true, works).0.is_err());
+        assert_eq!(job.state(), ("transcribed".into(), false, true));
+    }
+
+    #[test]
+    fn an_encode_only_job_leaves_the_status_alone() {
+        let job = Fixture::new("encode-only", 48_000);
+        assert_eq!(job.run(false, fails).0.unwrap(), None);
+        assert_eq!(job.state(), ("recorded".into(), true, false));
+        // Nothing left to do: a repeat is a no-op.
+        assert_eq!(job.run(false, fails).0.unwrap(), None);
+        assert_eq!(job.state(), ("recorded".into(), true, false));
     }
 }
