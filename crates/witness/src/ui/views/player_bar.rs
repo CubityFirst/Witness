@@ -331,11 +331,11 @@ pub fn show(
     detail: &MeetingDetail,
     timeline: &Timeline,
     st: &mut PlayerBarState,
+    snap: &PlayerSnapshot,
     gutter: f32,
 ) -> PlayerBarOutput {
     let mut out = PlayerBarOutput::default();
-    let snap = cx.player.snapshot();
-    sync_preferences(cx, &snap);
+    sync_preferences(cx, snap);
 
     bar_column(ui, gutter, |ui| {
         Frame::new()
@@ -351,14 +351,14 @@ pub fn show(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(10.0, 2.0);
-                time_row(ui, cx, detail, timeline, st, &snap);
+                time_row(ui, cx, detail, timeline, st, snap);
 
                 let mut volume = cx.prefs.volume.clamp(0.0, 1.0);
                 let mut speed = snap_speed(cx.prefs.speed);
                 let open_volume = std::mem::take(&mut st.open_volume_once);
                 let (controls, _) =
                     controls_row(ui, snap.playing, &mut volume, &mut speed, open_volume);
-                apply_controls(cx, detail, &snap, controls, volume, speed, &mut out);
+                apply_controls(cx, detail, snap, controls, volume, speed, &mut out);
             });
     });
     out

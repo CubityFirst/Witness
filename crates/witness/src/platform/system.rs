@@ -412,6 +412,24 @@ pub fn cursor_pos() -> PhysicalPosition<i32> {
     imp::cursor_pos()
 }
 
+/// CPU time this process has used so far (`crate::perf`).
+pub fn process_cpu_time() -> std::time::Duration {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        let mut t = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut t;
+        // SAFETY: the pseudo handle is always valid and all four outputs are.
+        if unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) }.is_ok() {
+            let ticks =
+                |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            return std::time::Duration::from_nanos((ticks(&t[2]) + ticks(&t[3])) * 100);
+        }
+    }
+    std::time::Duration::ZERO
+}
+
 /// A modal error MessageBox with no owner window: for startup failures and
 /// the panic hook, where there is no (usable) UI to report through.
 pub fn error_box(text: &str) {

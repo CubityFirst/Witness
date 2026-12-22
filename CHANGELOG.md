@@ -23,6 +23,10 @@ still evolve quickly.
 - People, Stats, Review speakers and deleting a meeting stay quick in very
   large archives. The first launch after updating adds a database index,
   which takes a moment on a large archive.
+- The window redraws far less while recording, transcribing and playing.
+  The recording dot and spinners stand still while another window has the
+  focus, and the level meter moves in steps.
+- Your own card on People lists the newest 25 meetings, with "Show all".
 
 ### Fixed
 

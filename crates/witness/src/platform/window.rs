@@ -196,6 +196,12 @@ impl MainWindow {
         self.window.is_minimized().unwrap_or(false)
     }
 
+    /// Whether this is the window the user works in. The OS's answer, not
+    /// egui's `focused` (see `FlyoutState::tick`).
+    pub fn is_foreground(&self) -> bool {
+        imp::is_foreground(self.hwnd)
+    }
+
     /// The outer window rect in physical pixels.
     fn outer_rect(&self) -> Option<RectI> {
         let pos = self.window.outer_position().ok()?;
@@ -399,7 +405,7 @@ impl FlyoutState {
         // reporting `Focused(true)` (spike U1-3), and then the focus-loss
         // edge would never fire. Losing the foreground still sends winit a
         // focus event, so a pass (and this tick) follows every loss.
-        let focused = imp::is_foreground(window.hwnd);
+        let focused = window.is_foreground();
         let mut rect = window.outer_rect();
         let mut out = FlyoutTick::default();
         if self.mode {

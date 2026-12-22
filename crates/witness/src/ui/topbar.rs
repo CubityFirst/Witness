@@ -77,8 +77,6 @@ const PILL_WARN: f32 = 14.0;
 const METER_WIDTH: f32 = 36.0;
 const METER_BAR: f32 = 4.0;
 const METER_GAP: f32 = 8.0;
-/// `.level-bar { transition: width 0.15s linear }`.
-const METER_TRANSITION: f32 = 0.15;
 
 /// Pill and nav fonts.
 fn pill_font() -> FontId {
@@ -108,7 +106,8 @@ const FAKE_WARNING: &str = "Microphone device was lost during recording";
 /// draws the bar as if recording (12:34, live captions on, some level),
 /// `=warn` adds a capture warning and its banner, `=busy` shows a
 /// transcription in progress instead. Real state is untouched and the
-/// bar's recording actions are ignored while faking.
+/// bar's recording actions are ignored while faking. (`=live` instead sends
+/// the events of a recording through the real path: `crate::perf`.)
 #[cfg(debug_assertions)]
 fn fake_recording() -> Option<Fake> {
     static FAKE: std::sync::OnceLock<Option<Fake>> = std::sync::OnceLock::new();
@@ -190,9 +189,6 @@ struct BarModel {
     bookmark_tooltip: String,
     /// Microphone and system-audio RMS (0..1).
     levels: (f32, f32),
-    /// Ease the level meter; never in a hidden window (a hidden root still
-    /// runs full passes).
-    animate_meter: bool,
     /// Meetings is "active" only on Meetings (not on Search or a
     /// transcript) — and beside a transcript while the Meetings list is on
     /// screen in a split.
@@ -228,9 +224,6 @@ impl BarModel {
                 .level
                 .as_ref()
                 .map_or((0.0, 0.0), |l| (l.mic_rms, l.loopback_rms)),
-            animate_meter: cx.window.is_shown()
-                && !cx.window.is_minimized()
-                && icons::animations_enabled(),
             active: active_nav(cx.view, split_list),
         };
         match fake_recording() {
@@ -1457,7 +1450,8 @@ fn recording_pill_response(
 
 /// Two stacked bars in `rect` on a faint track: microphone (accent) and
 /// system audio (ok), each `min(100, rms·300)` % of the meter, at least
-/// 2 pt, easing over 0.15 s.
+/// 2 pt. Drawn as they arrive (every 500 ms): easing would redraw the whole
+/// window at the display's rate between them.
 fn level_meter(ui: &mut egui::Ui, rect: Rect, model: &BarModel) {
     let response = ui.interact(rect, ui.id().with("level-meter"), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, METER_LABEL));
@@ -1466,16 +1460,7 @@ fn level_meter(ui: &mut egui::Ui, rect: Rect, model: &BarModel) {
         .into_iter()
         .enumerate()
     {
-        let target = meter_width(rms);
-        let width = if model.animate_meter {
-            ui.ctx().animate_value_with_time(
-                ui.id().with(("level-bar", row)),
-                target,
-                METER_TRANSITION,
-            )
-        } else {
-            target
-        };
+        let width = meter_width(rms);
         let top = rect.top() + row as f32 * (METER_BAR + 2.0);
         let track = Rect::from_min_size(
             egui::pos2(rect.left(), top),
@@ -1958,7 +1943,6 @@ mod tests {
             pill,
             bookmark_tooltip: bookmark_tooltip(Some("ctrl+alt+b")),
             levels: (0.1, 0.05),
-            animate_meter: false,
             active: Some(NavItem::Meetings),
         }
     }

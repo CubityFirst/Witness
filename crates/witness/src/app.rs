@@ -11,7 +11,7 @@
 //! an irreversible `teardown_and_exit`, so a failed restart spawn or
 //! installer launch leaves the app fully running.
 
-use crate::bridge::{wake_root, OpDone, RecOrigin, Tasks, UiMsg, UiSink};
+use crate::bridge::{repaint_after, wake_root, LevelSlot, OpDone, RecOrigin, Tasks, UiMsg, UiSink};
 use crate::model::{Effect, ShellModel, UpdatePhase};
 use crate::platform::hotkeys::{HotkeyAction, Hotkeys};
 use crate::platform::single_instance::InstanceGuard;
@@ -44,8 +44,6 @@ use witness_core::{AppCore, CoreEvent, ExitPurpose, RecCmd};
 
 /// How long `ensure_ui_pass` may wait for the overlay before giving up.
 const UI_PASS_TIMEOUT: Duration = Duration::from_secs(2);
-/// Animation frame interval while something visible animates.
-const ANIMATION_FRAME: Duration = Duration::from_millis(33);
 /// How long exit paths wait for the notes writer.
 const NOTES_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long exit paths wait for the ops their own `flush` started (a
@@ -124,6 +122,7 @@ pub struct WitnessApp {
     core: Arc<AppCore>,
     tasks: Tasks,
     rx: Receiver<UiMsg>,
+    level: Arc<LevelSlot>,
     /// Taken at the point of no return (`teardown_and_exit`).
     shell_objects: Option<ShellObjects>,
     window: MainWindow,
@@ -195,6 +194,8 @@ pub struct WitnessApp {
     debug_panic_hotkey: bool,
     /// Debug builds: an off-screen snapshot run (`crate::snapshot`).
     snapshot: Option<crate::snapshot::Snapshot>,
+    /// Debug builds: count frames and exit (`WITNESS_DEBUG_PERF`).
+    perf: Option<crate::perf::Perf>,
     /// Windows' app mode and accent, re-read every few seconds.
     system_theme: SystemTheme,
     /// The Ctrl+K command palette.
@@ -311,6 +312,9 @@ impl WitnessApp {
         let player = Player::spawn(Arc::new(move || wake_root(&repaint_ctx)));
 
         let tasks = Tasks::new(core.clone(), ctx.clone(), &sink);
+        if crate::perf::fake_live() {
+            crate::perf::start_fake_recording(sink.clone());
+        }
         let mut shell = ShellModel::new();
         shell.record_hotkey = hotkeys.record_combo();
         shell.bookmark_hotkey = hotkeys.bookmark_combo();
@@ -324,6 +328,7 @@ impl WitnessApp {
             core,
             tasks,
             rx,
+            level: sink.level_slot(),
             shell_objects: Some(ShellObjects {
                 tray,
                 hotkeys,
@@ -367,7 +372,8 @@ impl WitnessApp {
             text_scale: system::text_scale_factor(),
             debug_panic_hotkey: cfg!(debug_assertions)
                 && std::env::var_os("WITNESS_DEBUG_PANIC_HOTKEY").is_some_and(|v| v == "1"),
-            snapshot: snapshot.map(crate::snapshot::Snapshot::new),
+            snapshot: snapshot.and_then(crate::snapshot::Snapshot::new),
+            perf: crate::perf::duration().map(crate::perf::Perf::start),
             system_theme,
             palette: CommandPalette::new(),
             onboarding,
@@ -506,7 +512,8 @@ impl WitnessApp {
                     self.shell.refresh_tick += 1;
                 }
             }
-            OpDone::Status(status) => {
+            OpDone::Status(mut status) => {
+                crate::perf::fake_status(&mut status);
                 self.shell.set_status(status);
                 self.status_landed();
             }
@@ -1509,10 +1516,17 @@ fn teardown_and_exit(shell: Option<ShellObjects>, code: i32) -> ! {
 }
 
 impl eframe::App for WitnessApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(perf) = &self.perf {
+            perf.frame(frame);
+        }
         self.fonts.install_pending(ctx);
         while let Ok(msg) = self.rx.try_recv() {
             self.handle_msg(ctx, msg);
+        }
+        let visible = self.window.is_shown() && !self.window.is_minimized();
+        if let Some(level) = self.level.take(visible) {
+            self.handle_core(ctx, CoreEvent::RecordingLevel(level));
         }
         let transcribing = self.shell.transcribing();
         let colour_tray = self.prefs.tray_icon == TrayIconStyle::Colour;
@@ -1633,6 +1647,10 @@ impl eframe::App for WitnessApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         widgets::track_focus_visible(&ctx);
+        icons::set_foreground(&ctx, self.window.is_foreground());
+        if let Some(perf) = &self.perf {
+            perf.pass();
+        }
         if self.debug_panic_hotkey
             && ctx.input(|i| {
                 i.modifiers.ctrl && i.modifiers.alt && i.modifiers.shift && i.key_pressed(Key::F12)
@@ -1765,11 +1783,10 @@ impl eframe::App for WitnessApp {
         self.persist_prefs(&ctx);
 
         // Never animate a hidden or minimized window (design §4.2).
-        if icons::take_animation_request(&ctx)
-            && self.window.is_shown()
-            && !self.window.is_minimized()
-        {
-            ctx.request_repaint_after(ANIMATION_FRAME);
+        if let Some(interval) = icons::take_animation_request(&ctx) {
+            if self.window.is_shown() && !self.window.is_minimized() {
+                repaint_after(&ctx, interval);
+            }
         }
     }
 

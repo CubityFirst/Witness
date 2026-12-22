@@ -5,6 +5,9 @@
 //! — goes through ONE unbounded crossbeam channel of [`UiMsg`], drained in
 //! `WitnessApp::logic()` (which runs on every repaint, hidden or minimized).
 //! Each send is followed by a repaint request so the drain happens promptly.
+//! The one exception is the recording level (2 Hz for a whole meeting): it
+//! goes through a latest-value slot, [`LevelSlot`], and wakes nothing while
+//! the window is hidden or minimized, where a pass would draw it unseen.
 //! Those requests always target the ROOT viewport ([`wake_root`]): a plain
 //! `request_repaint()` from another thread resolves to whichever viewport is
 //! mid-pass, so while the captions overlay renders it would wake only the
@@ -27,6 +30,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use witness_core::events::RecordingLevel;
 use witness_core::models::ModelInfo;
 use witness_core::service::{AppStatus, PreparedUpdate, UpdateInfo};
 use witness_core::{AppCore, CoreEvent, CoreResult, EventSink, RecCmd, RecOutcome};
@@ -138,11 +142,41 @@ pub fn wake_root_after(ctx: &egui::Context, delay: Duration) {
     }
 }
 
+/// A repaint `delay` from now, for periodic frames. egui takes a predicted
+/// frame time (1/60 s) off every requested delay, which would turn 33 ms
+/// into 16; this adds it back.
+pub fn repaint_after(ctx: &egui::Context, delay: Duration) {
+    let predicted = Duration::try_from_secs_f32(ctx.input(|i| i.predicted_dt)).unwrap_or_default();
+    ctx.request_repaint_after(delay + predicted);
+}
+
+/// The newest recording level, and whether a new one is worth a pass.
+pub struct LevelSlot {
+    latest: Mutex<Option<RecordingLevel>>,
+    /// The main window is shown and not minimized (as of the last pass).
+    visible: AtomicBool,
+}
+
+impl LevelSlot {
+    fn set(&self, level: Option<RecordingLevel>) {
+        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = level;
+    }
+
+    /// `logic()`, every pass, after draining the channel (a level stored
+    /// behind a drained stop belongs to the next recording). `visible` is
+    /// stored first, so a level that skipped its wake is in the slot by now.
+    pub fn take(&self, visible: bool) -> Option<RecordingLevel> {
+        self.visible.store(visible, Ordering::SeqCst);
+        self.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
 /// The core's `EventSink` and the shell handlers' way into the UI thread.
 #[derive(Clone)]
 pub struct UiSink {
     tx: Sender<UiMsg>,
     ctx: Arc<OnceLock<egui::Context>>,
+    level: Arc<LevelSlot>,
 }
 
 impl UiSink {
@@ -153,6 +187,10 @@ impl UiSink {
             UiSink {
                 tx,
                 ctx: Arc::new(OnceLock::new()),
+                level: Arc::new(LevelSlot {
+                    latest: Mutex::new(None),
+                    visible: AtomicBool::new(true),
+                }),
             },
             rx,
         )
@@ -173,6 +211,10 @@ impl UiSink {
         self.repaint();
     }
 
+    pub fn level_slot(&self) -> Arc<LevelSlot> {
+        self.level.clone()
+    }
+
     pub(crate) fn sender(&self) -> Sender<UiMsg> {
         self.tx.clone()
     }
@@ -187,7 +229,21 @@ impl UiSink {
 impl EventSink for UiSink {
     fn emit(&self, event: CoreEvent) {
         let high_rate = event.is_high_rate();
-        let _ = self.tx.send(UiMsg::Core(event));
+        match event {
+            CoreEvent::RecordingLevel(level) => {
+                self.level.set(Some(level));
+                if !self.level.visible.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            event => {
+                if matches!(event, CoreEvent::RecordingStopped(_)) {
+                    // Never show an ended recording's level after its stop.
+                    self.level.set(None);
+                }
+                let _ = self.tx.send(UiMsg::Core(event));
+            }
+        }
         if let Some(ctx) = self.ctx.get() {
             if high_rate {
                 // One pass drains a whole burst.
@@ -504,6 +560,63 @@ mod tests {
         Task { rx, done: false }
     }
 
+    /// Held by tests that set `UI_DEAD` or count wakes (it silences them).
+    static UI_DEAD_TESTS: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn levels_wake_only_a_visible_window_and_never_outlive_a_stop() {
+        use witness_core::events::RecordingStopped;
+        let _serial = UI_DEAD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (sink, rx) = UiSink::new();
+        let ctx = egui::Context::default();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = wakes.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        sink.set_context(ctx.clone());
+        let pass = || {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
+            wakes.swap(0, Ordering::SeqCst)
+        };
+        // Settle the context's own start-up repaints.
+        for _ in 0..4 {
+            pass();
+        }
+        let level = |elapsed_ms| {
+            CoreEvent::RecordingLevel(RecordingLevel {
+                mic_rms: 0.1,
+                loopback_rms: 0.1,
+                elapsed_ms,
+            })
+        };
+        let slot = sink.level_slot();
+
+        assert!(slot.take(true).is_none());
+        sink.emit(level(500));
+        assert_eq!(pass(), 1, "shown: a level asks for a pass");
+        assert_eq!(slot.take(false).map(|l| l.elapsed_ms), Some(500));
+
+        // Hidden: only the newest is kept, nothing wakes, nothing queues.
+        sink.emit(level(1_000));
+        sink.emit(level(1_500));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        assert!(rx.try_recv().is_err());
+        // Every other event still wakes a hidden window.
+        sink.emit(CoreEvent::MeetingsChanged);
+        assert!(pass() > 0);
+        assert!(rx.try_recv().is_ok());
+        // The first pass after showing has the current time.
+        assert_eq!(slot.take(true).map(|l| l.elapsed_ms), Some(1_500));
+
+        sink.emit(level(2_000));
+        sink.emit(CoreEvent::RecordingStopped(RecordingStopped {
+            meeting_id: 1,
+        }));
+        assert!(slot.take(true).is_none());
+    }
+
     #[test]
     fn task_yields_its_value_once() {
         let mut task = task_from(|| 41 + 1);
@@ -614,6 +727,7 @@ mod tests {
     /// writer thread) must still return instead of blocking on it.
     #[test]
     fn emits_never_block_on_a_held_context_lock_once_the_ui_is_dead() {
+        let _serial = UI_DEAD_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let (sink, rx) = UiSink::new();
         let ctx = egui::Context::default();
         sink.set_context(ctx.clone());
@@ -633,6 +747,7 @@ mod tests {
                 "an emit blocked on the egui Context lock"
             );
         });
+        UI_DEAD.store(false, Ordering::SeqCst);
         assert_eq!(rx.try_iter().count(), 2);
     }
 }
