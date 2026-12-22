@@ -90,7 +90,8 @@ impl StreamResampler {
         Ok(out)
     }
 
-    /// Flush any buffered tail (call once at end of stream).
+    /// Flush any buffered tail, at the end of the stream or before a long
+    /// silence. Later input continues as if zeros had been pushed.
     pub fn finish(&mut self) -> Result<Vec<f32>> {
         let Some(inner) = self.inner.as_mut() else {
             return Ok(Vec::new());

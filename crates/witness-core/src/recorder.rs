@@ -20,6 +20,13 @@ use std::time::{Duration, Instant};
 pub const TARGET_RATE: u32 = 48_000;
 /// Gap/drift beyond this is corrected with inserted silence.
 const GAP_THRESHOLD: u64 = (TARGET_RATE as u64) / 4; // 250 ms
+/// A track with nothing to deliver is padded up to this far behind the newest
+/// packet. Far above both `GAP_THRESHOLD` (its next packet still gets the exact
+/// fill) and any delay between the two capture threads (padding must never
+/// overtake real audio, or the fast-clock trim would drop it).
+const PAD_MARGIN: u64 = 5 * TARGET_RATE as u64;
+/// Silence is written in blocks of at most this many samples.
+const SILENCE_BLOCK: u64 = TARGET_RATE as u64;
 const LEVEL_INTERVAL: Duration = Duration::from_millis(500);
 const FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -101,7 +108,11 @@ struct Track {
     writer: hound::WavWriter<BufWriter<File>>,
     resampler: Option<StreamResampler>,
     written: u64, // 48 kHz samples written so far
-    sq_sum: f64,  // running sum of squares for the level meter
+    /// Part of `written` that `pad_to` added since the last packet.
+    padded: u64,
+    /// A packet arrived since the last `pad_lagging`.
+    delivering: bool,
+    sq_sum: f64, // running sum of squares for the level meter
     sq_n: u64,
     /// Tee to the live-transcription worker (dropped when it's disabled).
     live: Option<crossbeam_channel::Sender<LiveMsg>>,
@@ -131,6 +142,8 @@ impl Track {
             writer,
             resampler: None,
             written: 0,
+            padded: 0,
+            delivering: false,
             sq_sum: 0.0,
             sq_n: 0,
             live,
@@ -218,8 +231,15 @@ impl Track {
     }
 
     fn write_silence(&mut self, count: u64) -> Result<()> {
-        for _ in 0..count {
-            self.writer.write_sample(0i16)?;
+        let mut left = count;
+        while left > 0 {
+            let block = left.min(SILENCE_BLOCK) as u32;
+            let mut writer = self.writer.get_i16_writer(block);
+            for _ in 0..block {
+                writer.write_sample(0i16);
+            }
+            writer.flush()?;
+            left -= block as u64;
         }
         self.written += count;
         if count > 0 {
@@ -231,6 +251,23 @@ impl Track {
                 count,
             );
         }
+        Ok(())
+    }
+
+    /// Write the silence of a quiet track up to `target` ahead of time.
+    fn pad_to(&mut self, target: u64) -> Result<()> {
+        if self.padded == 0 && target > self.written {
+            // The resampler still holds the end of the last sound, which
+            // belongs before the silence (nothing at 48 kHz).
+            if let Some(r) = self.resampler.as_mut() {
+                let tail = r.finish()?;
+                self.write_samples(&tail)?;
+            }
+        }
+        // Whole 16 kHz samples, so the live timeline doesn't lose the rest.
+        let count = target.saturating_sub(self.written) / 3 * 3;
+        self.write_silence(count)?;
+        self.padded += count;
         Ok(())
     }
 
@@ -246,8 +283,170 @@ impl Track {
     }
 }
 
-fn sync_live_health(health: &mut RecordingHealth, mic: &Track, lop: &Track) {
-    for (track, track_health) in [(mic, &mut health.mic), (lop, &mut health.loopback)] {
+/// Both tracks plus the shared QPC timeline: everything the writer thread does
+/// with one capture message, kept free of threads and clocks so it can be tested.
+struct Tracks {
+    mic: Track,
+    lop: Track,
+    /// QPC of the session origin = first packet seen on either track.
+    origin: Option<u64>,
+    /// Timeline position of the latest timestamped packet, 48 kHz samples.
+    now: u64,
+}
+
+impl Tracks {
+    fn new(mic: Track, lop: Track) -> Tracks {
+        Tracks {
+            mic,
+            lop,
+            origin: None,
+            now: 0,
+        }
+    }
+
+    fn track_mut(&mut self, kind: TrackKind) -> &mut Track {
+        match kind {
+            TrackKind::Mic => &mut self.mic,
+            TrackKind::Loopback => &mut self.lop,
+        }
+    }
+
+    fn apply(&mut self, msg: CaptureMsg, health: &mut RecordingHealth) -> Result<()> {
+        match msg {
+            CaptureMsg::Format { kind, sample_rate } => {
+                let track = self.track_mut(kind);
+                // Flush the previous device's resampler tail before
+                // switching rates (device change mid-recording).
+                if let Some(mut r) = track.resampler.take() {
+                    let tail = r.finish()?;
+                    track.write_samples(&tail)?;
+                }
+                track.resampler = Some(StreamResampler::new(sample_rate, TARGET_RATE)?);
+                let track_health = health.track_mut(kind);
+                track_health.connected = true;
+                track_health.fatal_error = None;
+            }
+            CaptureMsg::Packet {
+                kind,
+                samples,
+                qpc_100ns,
+            } => {
+                let expected = (qpc_100ns != 0).then(|| {
+                    let origin = *self.origin.get_or_insert(qpc_100ns);
+                    qpc_100ns
+                        .saturating_sub(origin)
+                        .saturating_mul(TARGET_RATE as u64)
+                        / 10_000_000
+                });
+                self.now = expected.unwrap_or(self.now);
+                let track = self.track_mut(kind);
+                track.padded = 0;
+                track.delivering = true;
+                if track.resampler.is_none() {
+                    // Packet before Format shouldn't happen; be safe.
+                    track.resampler = Some(StreamResampler::new(TARGET_RATE, TARGET_RATE)?);
+                }
+                let mut skip = 0usize;
+                if let Some(expected) = expected {
+                    // Pre-pad late starters / fill gaps (silent
+                    // loopback stretches deliver no packets at all).
+                    if expected > track.written + GAP_THRESHOLD {
+                        track.write_silence(expected - track.written)?;
+                    } else if track.written > expected + GAP_THRESHOLD {
+                        // Device clock running fast: drop the excess
+                        // so tracks can't drift apart unboundedly.
+                        // (Skip counted in 48 kHz samples but applied
+                        // at device rate — coarse on purpose; the
+                        // threshold keeps it from thrashing.)
+                        skip = ((track.written - expected - GAP_THRESHOLD / 2) as usize)
+                            .min(samples.len());
+                    }
+                }
+                let out = track.resampler.as_mut().unwrap().push(&samples[skip..])?;
+                track.write_samples(&out)?;
+            }
+            CaptureMsg::Overflow {
+                kind,
+                packets,
+                samples,
+                sample_rate,
+            } => {
+                let silence =
+                    samples.saturating_mul(TARGET_RATE as u64) / sample_rate.max(1) as u64;
+                let track = self.track_mut(kind);
+                // Padding may already cover part of the dropped span.
+                let covered = silence.min(track.padded);
+                track.padded -= covered;
+                track.write_silence(silence - covered)?;
+                let dropped_ms = samples.saturating_mul(1000) / sample_rate.max(1) as u64;
+                let track_health = health.track_mut(kind);
+                track_health.capture_overflow_count += packets;
+                track_health.capture_dropped_ms += dropped_ms;
+                log::warn!(
+                    "{} capture overflow: {} packets / {} ms replaced with silence",
+                    kind.name(),
+                    packets,
+                    dropped_ms
+                );
+            }
+            CaptureMsg::DeviceLost { kind } => {
+                log::warn!("{} device lost; waiting for reopen", kind.name());
+                let track_health = health.track_mut(kind);
+                track_health.connected = false;
+                track_health.device_loss_count += 1;
+            }
+            CaptureMsg::Fatal { kind, error } => {
+                // Keep recording the surviving track rather than
+                // aborting the whole meeting.
+                log::error!("{} capture failed permanently: {}", kind.name(), error);
+                let track_health = health.track_mut(kind);
+                track_health.connected = false;
+                track_health.fatal_error = Some(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep a track that delivers nothing (loopback while the system is
+    /// silent, an unplugged microphone) close behind the timeline. Left to its
+    /// next packet or to Stop, hours of silence became one write that stalled
+    /// this thread long enough to overflow the capture queue. A track that does
+    /// deliver is left alone however far behind it looks: padding would land
+    /// inside real audio, or make the fast-clock trim drop some.
+    fn pad_lagging(&mut self) -> Result<()> {
+        let target = self.now.saturating_sub(PAD_MARGIN);
+        for track in [&mut self.mic, &mut self.lop] {
+            if !std::mem::take(&mut track.delivering) {
+                track.pad_to(target)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush resampler tails and pad to a common length, which is returned
+    /// (48 kHz samples). The WAVs still have to be finalized.
+    fn finish(&mut self) -> Result<u64> {
+        for track in [&mut self.mic, &mut self.lop] {
+            if let Some(mut r) = track.resampler.take() {
+                let tail = r.finish()?;
+                track.write_samples(&tail)?;
+            }
+        }
+        let target = self.mic.written.max(self.lop.written);
+        for track in [&mut self.mic, &mut self.lop] {
+            if track.written < target {
+                track.write_silence(target - track.written)?;
+            }
+        }
+        Ok(target)
+    }
+}
+
+fn sync_live_health(health: &mut RecordingHealth, tracks: &Tracks) {
+    for (track, track_health) in [
+        (&tracks.mic, &mut health.mic),
+        (&tracks.lop, &mut health.loopback),
+    ] {
         track_health.live_dropped_ms = track.live_dropped_48k * 1000 / TARGET_RATE as u64;
         track_health.live_disconnected = track.live_disconnected;
     }
@@ -289,8 +488,10 @@ pub fn start_with_health(
     std::fs::write(&meta_path, toml::to_string(&meta)?)
         .with_context(|| format!("writing {}", meta_path.display()))?;
 
-    let mut mic = Track::open(TrackKind::Mic, &mic_path, live.clone())?;
-    let mut lop = Track::open(TrackKind::Loopback, &loop_path, live)?;
+    let mut tracks = Tracks::new(
+        Track::open(TrackKind::Mic, &mic_path, live.clone())?,
+        Track::open(TrackKind::Loopback, &loop_path, live)?,
+    );
 
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = crossbeam_channel::bounded::<CaptureMsg>(CAPTURE_QUEUE_CAPACITY);
@@ -313,149 +514,39 @@ pub fn start_with_health(
             let mut last_health = health.clone();
             let writer_run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                 || -> Result<RecordingStats> {
-                    // QPC of the session origin = first packet seen on either track.
-                    let mut session_start: Option<u64> = None;
                     let mut last_level = Instant::now();
                     let mut last_flush = Instant::now();
 
                     loop {
                         match rx.recv_timeout(Duration::from_millis(100)) {
-                            Ok(CaptureMsg::Format { kind, sample_rate }) => {
-                                let idx = (kind == TrackKind::Loopback) as usize;
-                                let track = if idx == 0 { &mut mic } else { &mut lop };
-                                // Flush the previous device's resampler tail before
-                                // switching rates (device change mid-recording).
-                                if let Some(mut r) = track.resampler.take() {
-                                    let tail = r.finish()?;
-                                    track.write_samples(&tail)?;
-                                }
-                                track.resampler =
-                                    Some(StreamResampler::new(sample_rate, TARGET_RATE)?);
-                                let track_health = health.track_mut(kind);
-                                track_health.connected = true;
-                                track_health.fatal_error = None;
-                            }
-                            Ok(CaptureMsg::Packet {
-                                kind,
-                                samples,
-                                qpc_100ns,
-                            }) => {
-                                let track = if kind == TrackKind::Mic {
-                                    &mut mic
-                                } else {
-                                    &mut lop
-                                };
-                                if track.resampler.is_none() {
-                                    // Packet before Format shouldn't happen; be safe.
-                                    track.resampler =
-                                        Some(StreamResampler::new(TARGET_RATE, TARGET_RATE)?);
-                                }
-                                let mut skip = 0usize;
-                                if qpc_100ns != 0 {
-                                    let origin = *session_start.get_or_insert(qpc_100ns);
-                                    let expected = qpc_100ns
-                                        .saturating_sub(origin)
-                                        .saturating_mul(TARGET_RATE as u64)
-                                        / 10_000_000;
-                                    // Pre-pad late starters / fill gaps (silent
-                                    // loopback stretches deliver no packets at all).
-                                    if expected > track.written + GAP_THRESHOLD {
-                                        track.write_silence(expected - track.written)?;
-                                    } else if track.written > expected + GAP_THRESHOLD {
-                                        // Device clock running fast: drop the excess
-                                        // so tracks can't drift apart unboundedly.
-                                        // (Skip counted in 48 kHz samples but applied
-                                        // at device rate — coarse on purpose; the
-                                        // threshold keeps it from thrashing.)
-                                        skip = ((track.written - expected - GAP_THRESHOLD / 2)
-                                            as usize)
-                                            .min(samples.len());
-                                    }
-                                }
-                                let out =
-                                    track.resampler.as_mut().unwrap().push(&samples[skip..])?;
-                                track.write_samples(&out)?;
-                            }
-                            Ok(CaptureMsg::Overflow {
-                                kind,
-                                packets,
-                                samples,
-                                sample_rate,
-                            }) => {
-                                let silence = samples.saturating_mul(TARGET_RATE as u64)
-                                    / sample_rate.max(1) as u64;
-                                let track = if kind == TrackKind::Mic {
-                                    &mut mic
-                                } else {
-                                    &mut lop
-                                };
-                                track.write_silence(silence)?;
-                                let track_health = health.track_mut(kind);
-                                track_health.capture_overflow_count += packets;
-                                track_health.capture_dropped_ms +=
-                                    samples.saturating_mul(1000) / sample_rate.max(1) as u64;
-                                log::warn!(
-                                    "{} capture overflow: {} packets / {} ms replaced with silence",
-                                    kind.name(),
-                                    packets,
-                                    samples.saturating_mul(1000) / sample_rate.max(1) as u64
-                                );
-                            }
-                            Ok(CaptureMsg::DeviceLost { kind }) => {
-                                log::warn!("{} device lost; waiting for reopen", kind.name());
-                                let track_health = health.track_mut(kind);
-                                track_health.connected = false;
-                                track_health.device_loss_count += 1;
-                            }
-                            Ok(CaptureMsg::Fatal { kind, error }) => {
-                                // Keep recording the surviving track rather than
-                                // aborting the whole meeting.
-                                log::error!(
-                                    "{} capture failed permanently: {}",
-                                    kind.name(),
-                                    error
-                                );
-                                let track_health = health.track_mut(kind);
-                                track_health.connected = false;
-                                track_health.fatal_error = Some(error);
-                            }
+                            Ok(msg) => tracks.apply(msg, &mut health)?,
                             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
                         }
 
                         if last_level.elapsed() >= LEVEL_INTERVAL {
                             last_level = Instant::now();
+                            tracks.pad_lagging()?;
+                            let (mic, lop) = (&mut tracks.mic, &mut tracks.lop);
                             let elapsed_ms =
                                 mic.written.max(lop.written) * 1000 / TARGET_RATE as u64;
                             on_level(mic.take_rms(), lop.take_rms(), elapsed_ms);
-                            sync_live_health(&mut health, &mic, &lop);
+                            sync_live_health(&mut health, &tracks);
                             emit_health_if_changed(&health, &mut last_health, &on_health);
                         }
                         if last_flush.elapsed() >= FLUSH_INTERVAL {
                             last_flush = Instant::now();
+                            let (mic, lop) = (&mut tracks.mic, &mut tracks.lop);
                             mic.writer.flush().context("flushing microphone WAV")?;
                             lop.writer.flush().context("flushing loopback WAV")?;
                         }
                     }
 
-                    // Finalize: flush resampler tails, pad to a common length.
-                    for track in [&mut mic, &mut lop] {
-                        if let Some(mut r) = track.resampler.take() {
-                            let tail = r.finish()?;
-                            track.write_samples(&tail)?;
-                        }
-                    }
-                    let target = mic.written.max(lop.written);
-                    for track in [&mut mic, &mut lop] {
-                        if track.written < target {
-                            track.write_silence(target - track.written)?;
-                        }
-                    }
-                    let duration_ms = target * 1000 / TARGET_RATE as u64;
-                    sync_live_health(&mut health, &mic, &lop);
+                    let duration_ms = tracks.finish()? * 1000 / TARGET_RATE as u64;
+                    sync_live_health(&mut health, &tracks);
                     emit_health_if_changed(&health, &mut last_health, &on_health);
-                    mic.writer.finalize()?;
-                    lop.writer.finalize()?;
+                    tracks.mic.writer.finalize()?;
+                    tracks.lop.writer.finalize()?;
                     Ok(RecordingStats {
                         duration_ms,
                         health: health.clone(),
@@ -542,6 +633,311 @@ mod tests {
 
         drop(track);
         let _ = std::fs::remove_file(path);
+    }
+
+    enum Step {
+        Msg(CaptureMsg),
+        /// The writer thread's 500 ms timer.
+        Tick,
+    }
+
+    /// The 10 ms packet `i` of a track, never zero so that audio cannot hide
+    /// in padding.
+    fn packet(kind: TrackKind, rate: u32, i: u64) -> CaptureMsg {
+        CaptureMsg::Packet {
+            kind,
+            samples: vec![0.1 + (i % 800) as f32 / 1000.0; rate as usize / 100],
+            qpc_100ns: 1_000_000_000 + i * 100_000,
+        }
+    }
+
+    /// 25 s of packets. `on(track, i)` says whether a track delivers packet
+    /// `i`; `extra(i)` adds steps after it.
+    fn script(
+        lop_rate: u32,
+        on: impl Fn(TrackKind, u64) -> bool,
+        extra: impl Fn(u64) -> Vec<Step>,
+    ) -> Vec<Step> {
+        let rates = [
+            (TrackKind::Mic, TARGET_RATE),
+            (TrackKind::Loopback, lop_rate),
+        ];
+        let mut steps: Vec<Step> = rates
+            .iter()
+            .map(|&(kind, sample_rate)| Step::Msg(CaptureMsg::Format { kind, sample_rate }))
+            .collect();
+        for i in 0..2_500u64 {
+            for (kind, rate) in rates {
+                if on(kind, i) {
+                    steps.push(Step::Msg(packet(kind, rate, i)));
+                }
+            }
+            steps.extend(extra(i));
+            if i % 50 == 49 {
+                steps.push(Step::Tick);
+            }
+        }
+        steps
+    }
+
+    struct Session {
+        mic: Vec<i16>,
+        lop: Vec<i16>,
+        /// Most samples one step added to one track: how long the writer
+        /// thread can keep the capture queue waiting.
+        longest: u64,
+    }
+
+    /// Runs a script; without `pad`, silence is only written when the next
+    /// packet or the end of the recording asks for it.
+    fn run(
+        steps: Vec<Step>,
+        pad: bool,
+        live: Option<crossbeam_channel::Sender<LiveMsg>>,
+    ) -> Session {
+        static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "witness-rec-script-{}-{}",
+            std::process::id(),
+            RUNS.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mic, lop, _) = wav_paths(&dir, 1);
+        let mut tracks = Tracks::new(
+            Track::open(TrackKind::Mic, &mic, live.clone()).unwrap(),
+            Track::open(TrackKind::Loopback, &lop, live).unwrap(),
+        );
+        let mut health = RecordingHealth::default();
+        let mut longest = 0;
+        for step in steps.into_iter().map(Some).chain([None]) {
+            let before = (tracks.mic.written, tracks.lop.written);
+            match step {
+                Some(Step::Msg(msg)) => tracks.apply(msg, &mut health).unwrap(),
+                Some(Step::Tick) if pad => tracks.pad_lagging().unwrap(),
+                Some(Step::Tick) => {}
+                None => drop(tracks.finish().unwrap()),
+            }
+            longest = longest
+                .max(tracks.mic.written - before.0)
+                .max(tracks.lop.written - before.1);
+        }
+        tracks.mic.writer.finalize().unwrap();
+        tracks.lop.writer.finalize().unwrap();
+        let [mic, lop] = [mic, lop].map(|path| {
+            let mut reader = hound::WavReader::open(path).unwrap();
+            reader.samples::<i16>().map(|s| s.unwrap()).collect()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        Session { mic, lop, longest }
+    }
+
+    /// A long-silent loopback used to be written as one burst when sound
+    /// returned or at Stop. Past ~2.5 s of writing, that overflowed the
+    /// capture queue and cost microphone audio.
+    #[test]
+    fn silent_track_never_becomes_one_long_burst() {
+        for (name, resumes_at) in [("sound returns", 2_200), ("silent until Stop", u64::MAX)] {
+            let steps = || {
+                script(
+                    TARGET_RATE,
+                    |kind, i| kind == TrackKind::Mic || i >= resumes_at,
+                    |_| Vec::new(),
+                )
+            };
+            let (before, after) = (run(steps(), false, None), run(steps(), true, None));
+            assert!(before.longest > 20 * TARGET_RATE as u64, "{name}");
+            assert!(
+                after.longest <= PAD_MARGIN + TARGET_RATE as u64,
+                "{name}: one step wrote {} samples",
+                after.longest
+            );
+            assert!(before.mic == after.mic && before.lop == after.lop, "{name}");
+        }
+    }
+
+    #[test]
+    fn padding_as_it_goes_leaves_48k_recordings_identical() {
+        type On = fn(TrackKind, u64) -> bool;
+        type Extra = fn(u64) -> Vec<Step>;
+        fn overflow(kind: TrackKind, seconds: u64) -> Step {
+            Step::Msg(CaptureMsg::Overflow {
+                kind,
+                packets: seconds * 100,
+                samples: seconds * TARGET_RATE as u64,
+                sample_rate: TARGET_RATE,
+            })
+        }
+        let none: Extra = |_| Vec::new();
+        let cases: [(&str, On, Extra); 6] = [
+            ("both run", |_, _| true, none),
+            (
+                "bursts of sound",
+                |kind, i| kind == TrackKind::Mic || i % 900 < 117,
+                none,
+            ),
+            (
+                "microphone unplugged",
+                |kind, i| kind == TrackKind::Loopback || !(400..1_721).contains(&i),
+                none,
+            ),
+            (
+                "short gaps",
+                |kind, i| kind == TrackKind::Mic || i % 200 < 120,
+                none,
+            ),
+            // The writer stalled for 9 s: both tracks lose the same span, but
+            // the timer fires between the two reports.
+            (
+                "overflow on both",
+                |kind, i| !(800..1_700 + (kind == TrackKind::Mic) as u64).contains(&i),
+                |i| match i {
+                    1_699 => vec![
+                        overflow(TrackKind::Mic, 9),
+                        Step::Msg(packet(TrackKind::Mic, TARGET_RATE, 1_700)),
+                        Step::Tick,
+                        overflow(TrackKind::Loopback, 9),
+                    ],
+                    _ => Vec::new(),
+                },
+            ),
+            // Sound returns while the queue is full, then goes away again.
+            (
+                "overflow after silence",
+                |kind, i| kind == TrackKind::Mic || i < 300,
+                |i| match i {
+                    1_500 | 1_700 => vec![overflow(TrackKind::Loopback, 1)],
+                    _ => Vec::new(),
+                },
+            ),
+        ];
+        for (name, on, extra) in cases {
+            let steps = || script(TARGET_RATE, on, extra);
+            let (before, after) = (run(steps(), false, None), run(steps(), true, None));
+            assert!(before.mic == after.mic, "{name}: microphone changed");
+            assert!(before.lop == after.lop, "{name}: loopback changed");
+        }
+    }
+
+    /// Without a timestamp on the leading track there is no shared timeline
+    /// to pad against, and padding ahead of it would trim real audio later.
+    #[test]
+    fn a_track_without_timestamps_never_pushes_the_other_ahead() {
+        let steps = || {
+            let mut steps = script(
+                TARGET_RATE,
+                |kind, i| kind == TrackKind::Mic || i >= 2_000,
+                |_| Vec::new(),
+            );
+            for step in &mut steps {
+                if let Step::Msg(CaptureMsg::Packet {
+                    kind: TrackKind::Mic,
+                    qpc_100ns,
+                    ..
+                }) = step
+                {
+                    *qpc_100ns = 0;
+                }
+            }
+            steps
+        };
+        let (before, after) = (run(steps(), false, None), run(steps(), true, None));
+        assert!(before.mic == after.mic && before.lop == after.lop);
+    }
+
+    /// Padding is for a track that delivers nothing. One that does deliver
+    /// must not be touched, however far off its or the other track's clock is.
+    #[test]
+    fn a_delivering_track_is_never_padded() {
+        let mic_only_qpc = |f: fn(u64) -> u64, target: TrackKind, from: u64| {
+            let mut steps = script(
+                TARGET_RATE,
+                |kind, i| kind != target || i >= from,
+                |_| Vec::new(),
+            );
+            for step in &mut steps {
+                if let Step::Msg(CaptureMsg::Packet {
+                    kind, qpc_100ns, ..
+                }) = step
+                {
+                    if *kind == target {
+                        *qpc_100ns = f(*qpc_100ns);
+                    }
+                }
+            }
+            run(steps, true, None)
+        };
+        // Late microphone without timestamps: silence may precede it, but
+        // none may land inside it.
+        let s = mic_only_qpc(|_| 0, TrackKind::Mic, 1_000);
+        let start = s.mic.iter().position(|&v| v != 0).unwrap();
+        assert!(s.mic[start..start + 1_500 * 480].iter().all(|&v| v != 0));
+
+        // Loopback stamped a minute ahead: the microphone keeps every sample.
+        let s = mic_only_qpc(|q| q + 600_000_000, TrackKind::Loopback, 0);
+        assert!(s.mic[..2_500 * 480].iter().all(|&v| v != 0));
+    }
+
+    /// At other device rates the resampler still holds the end of the last
+    /// sound when silence begins; it belongs before the padding, not after.
+    #[test]
+    fn resampler_tail_stays_in_front_of_the_padding() {
+        let steps = || {
+            script(
+                44_100,
+                |kind, i| kind == TrackKind::Mic || !(500..2_000).contains(&i),
+                |_| Vec::new(),
+            )
+        };
+        let (before, after) = (run(steps(), false, None), run(steps(), true, None));
+        // The tail can move the common end by up to two resampler blocks.
+        let all = 25 * 48_000;
+        assert!(before.mic[..all] == after.mic[..all]);
+        assert!(before.lop.len().abs_diff(after.lop.len()) <= 2_300);
+        // Sound from 0-5 s and 20-25 s, give or take the filter delay.
+        let is_sound = |s: &&i16| s.unsigned_abs() > 1_000;
+        let silence = &after.lop[5 * 48_000 + 100..20 * 48_000];
+        assert_eq!(silence.iter().filter(is_sound).count(), 0);
+        // Without padding the end of the sound waits for the next packet.
+        let misplaced = &before.lop[20 * 48_000..20 * 48_000 + 100];
+        assert!(misplaced.iter().filter(is_sound).count() > 0);
+        let sound = after.lop.iter().filter(is_sound).count();
+        assert!(sound.abs_diff(10 * 48_000) < 200, "{sound}");
+    }
+
+    #[test]
+    fn live_captions_see_the_same_timeline() {
+        let steps = || {
+            script(
+                TARGET_RATE,
+                |kind, i| kind == TrackKind::Mic || !(500..2_001).contains(&i),
+                |_| Vec::new(),
+            )
+        };
+        let positions = |pad| {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            run(steps(), pad, Some(tx));
+            // The live worker's own clock: 16 kHz samples, silence / 3.
+            let mut at = 0;
+            let mut audio = Vec::new();
+            for msg in rx {
+                match msg {
+                    LiveMsg::Audio {
+                        kind: TrackKind::Loopback,
+                        samples_48k,
+                    } => {
+                        audio.push(at);
+                        at += samples_48k.len() as u64 / 3;
+                    }
+                    LiveMsg::Silence {
+                        kind: TrackKind::Loopback,
+                        count_48k,
+                    } => at += count_48k / 3,
+                    _ => {}
+                }
+            }
+            audio
+        };
+        assert_eq!(positions(false), positions(true));
     }
 
     /// Real-device smoke test (needs a default mic + render device):
