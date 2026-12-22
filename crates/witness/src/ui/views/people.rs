@@ -22,8 +22,8 @@ use crate::ui::icons::ph;
 use crate::ui::theme::{self, pal, S1, S2, S3, S4};
 use crate::ui::toasts::Notice;
 use crate::ui::views::meetings::{
-    debug_flag, debug_index, empty_hero, follow_focus, list_keys_free, open_transcript,
-    read_list_keys, skeleton_at, skeleton_due, step_selection, ListKeys,
+    debug_flag, debug_index, empty_hero, follow_focus, list_keys_free, load_more_button,
+    open_transcript, read_list_keys, skeleton_at, skeleton_due, step_selection, ListKeys,
 };
 use crate::ui::views::search::search_field;
 use crate::ui::widgets::{self, KeyScroll};
@@ -51,6 +51,9 @@ const AVATAR: f32 = 32.0;
 const CHEVRON: f32 = 16.0;
 /// The one confirmation this view can have open.
 const CONFIRM_ID: &str = "people-confirm";
+/// Meetings an open card lists before "Show all": every row is laid out on
+/// every pass, and your own card has one per meeting in the archive.
+const MEETINGS_SHOWN: usize = 25;
 const HINT: &str = "\"Speaking\" totals come from transcribed segments; word counts are approximate. Unnamed speakers (Speaker 1…) aren't tracked across meetings; rename them to a person to include them here. Enrolled voices can also be managed in Settings.";
 
 // ----------------------------------------------------------------------
@@ -314,6 +317,8 @@ struct PeopleLoad {
 #[derive(Debug, Clone, PartialEq)]
 enum Action {
     Toggle(String),
+    /// "Show all N meetings" in the open card.
+    ShowAll,
     Open(i64),
     Forget {
         id: i64,
@@ -347,6 +352,8 @@ pub struct PeopleView {
     prints: Vec<PersonInfo>,
     /// The key of the one open card (accordion); survives reloads.
     expanded: Option<String>,
+    /// The open card lists all its meetings (until another card opens).
+    show_all: bool,
     load: Option<PeopleLoad>,
     load_error: Option<String>,
     /// Who "Forget voice…" is asking about.
@@ -381,6 +388,7 @@ impl PeopleView {
             weeks: Vec::new(),
             prints: Vec::new(),
             expanded: None,
+            show_all: false,
             load: None,
             load_error: None,
             confirm_for: None,
@@ -419,12 +427,14 @@ impl PeopleView {
             match action {
                 Action::Toggle(key) => {
                     self.cursor = Some(key.clone());
+                    self.show_all = false;
                     self.expanded = if self.expanded.as_ref() == Some(&key) {
                         None
                     } else {
                         Some(key)
                     };
                 }
+                Action::ShowAll => self.show_all = true,
                 Action::GoMeetings => cx.nav.go(View::Meetings),
                 Action::Review => cx.nav.go(View::Review),
                 Action::ClearSearch => {
@@ -598,6 +608,9 @@ impl PeopleView {
             if !name_matches(person, &cx.memory.people_search.text) {
                 cx.memory.people_search.clear();
             }
+            if self.expanded.as_ref() != Some(&key) {
+                self.show_all = false;
+            }
             self.expanded = Some(key);
         }
     }
@@ -699,7 +712,7 @@ impl PeopleView {
                 .and_then(|id| self.prints.iter().find(|p| p.id == id));
             let open = self.expanded.as_deref() == Some(person.key.as_str());
             let selected = self.cursor.as_deref() == Some(person.key.as_str());
-            let header = person_entry(ui, person, print, open, selected, actions);
+            let header = person_entry(ui, person, print, open, self.show_all, selected, actions);
             // Keyboard focus (Tab, egui's arrow moves) carries the
             // selection with it.
             if header.has_focus() && !selected {
@@ -1113,13 +1126,15 @@ fn meeting_row(ui: &mut egui::Ui, p: &PersonAgg, m: &PersonMeetingStat) -> Respo
 }
 
 /// One person: the row, and when open the detail under it: the stats
-/// grid, their meetings and "Forget voice…" (named people only). Returns
+/// grid, their meetings (the newest `MEETINGS_SHOWN` unless `show_all`) and
+/// "Forget voice…" (named people only). Returns
 /// the row's response.
 fn person_entry(
     ui: &mut egui::Ui,
     p: &PersonAgg,
     print: Option<&PersonInfo>,
     open: bool,
+    show_all: bool,
     selected: bool,
     actions: &mut Vec<Action>,
 ) -> Response {
@@ -1154,9 +1169,19 @@ fn person_entry(
             ui.add_space(S1);
             widgets::group(ui, |ui| stats_grid(ui, &stat_pairs(p, sample_seconds)));
             ui.add_space(S2);
-            for m in &p.meetings {
+            let shown = if show_all { usize::MAX } else { MEETINGS_SHOWN };
+            for m in p.meetings.iter().take(shown) {
                 if meeting_row(ui, p, m).clicked() {
                     actions.push(Action::Open(m.meeting_id));
+                }
+            }
+            if p.meetings.len() > shown {
+                let label = format!(
+                    "Show all {} meetings",
+                    fmt_thousands(p.meetings.len() as i64)
+                );
+                if load_more_button(ui, &label, true).clicked() {
+                    actions.push(Action::ShowAll);
                 }
             }
             if let (false, Some(id)) = (p.is_me, p.person_id) {
@@ -1387,15 +1412,41 @@ mod tests {
                 let weeks = bucket_weeks(day(2026, 10, 7), &[]);
                 trend_card(ui, &weeks);
                 let mut actions = Vec::new();
-                person_entry(ui, &people[0], None, true, true, &mut actions);
-                person_entry(ui, &people[1], None, true, false, &mut actions);
-                person_entry(ui, &people[1], None, false, true, &mut actions);
+                person_entry(ui, &people[0], None, true, false, true, &mut actions);
+                person_entry(ui, &people[1], None, true, false, false, &mut actions);
+                person_entry(ui, &people[1], None, false, false, true, &mut actions);
                 assert!(actions.is_empty());
                 // Nothing grew past the window.
                 assert!(ui.min_rect().right() <= width + 0.5, "at {width}");
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn a_long_card_lists_the_newest_meetings_until_show_all() {
+        let height = |meetings: i64, show_all: bool| {
+            let stats: Vec<_> = (0..meetings)
+                .map(|m| stat(None, "Me", m, 600_000, 300_000))
+                .collect();
+            let people = aggregate(&stats);
+            let ctx = theme::test_context();
+            let mut height = 0.0;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut actions = Vec::new();
+                person_entry(ui, &people[0], None, true, show_all, false, &mut actions);
+                height = ui.min_rect().height();
+            });
+            output.textures_delta.clear();
+            height
+        };
+        let limit = MEETINGS_SHOWN as i64;
+        // Up to the limit there is nothing more to show.
+        assert_eq!(height(limit, false), height(limit, true));
+        // Past it, one row says so, however many there are.
+        assert!(height(limit + 1, false) > height(limit, false));
+        assert_eq!(height(limit + 1, false), height(400, false));
+        assert!(height(400, true) > height(400, false) * 5.0);
     }
 
     /// The row never overflows its width (long names elide), and the

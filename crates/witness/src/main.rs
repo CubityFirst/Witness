@@ -13,6 +13,7 @@ mod app;
 mod bridge;
 mod model;
 mod panic;
+mod perf;
 mod platform;
 mod settings_store;
 mod snapshot;

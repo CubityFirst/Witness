@@ -42,7 +42,14 @@ building blocks in the "Rework kit" section of `ui/widgets.rs`.
 7. **Motion is quiet.** Page changes fade in over 150 ms with a 6 pt rise;
    a new transcript in the split cross-fades (120 ms); skeletons shimmer
    while a view first loads. Nothing animates with Windows animations off
-   or while the window is hidden or minimized.
+   or while the window is hidden or minimized. Every frame redraws the
+   whole window, so what can animate for hours — the recording dot and the
+   spinners — runs at 10 frames a second (`icons::pulse_alpha`,
+   `icons::paint_spinner`), and only while Witness is the foreground
+   window; in the background the dot is solid and the spinner still. The
+   level meter jumps to each 500 ms reading. Periodic repaints go through
+   `bridge::repaint_after`, because egui shortens every requested delay by
+   one 60 Hz frame.
 
 ## Themes
 
@@ -132,7 +139,8 @@ instance. Check every change at **380, 460, 640, 1000 and 1400** wide (the
 last shows the split) in both themes. Debug-only hooks reach states without
 input:
 
-- Shell: `WITNESS_DEBUG_FAKE_RECORDING=1|warn|busy`,
+- Shell: `WITNESS_DEBUG_FAKE_RECORDING=1|warn|busy` (drawn only; `live`:
+  see Measuring repaints),
   `WITNESS_DEBUG_MODEL_BANNER=1`, `WITNESS_DEBUG_CONFIRM=1`,
   `WITNESS_DEBUG_TOASTS=1`, `WITNESS_DEBUG_PALETTE=<query>|-` (+
   `WITNESS_DEBUG_PALETTE_SELECT=<row>`), `WITNESS_DEBUG_ONBOARDING=<1-5>`
@@ -163,11 +171,28 @@ input:
   `WITNESS_DEBUG_TRANSCRIPT_FIND=<query>[,<hit>]`,
   `WITNESS_DEBUG_TRANSCRIPT_FILTER=<label>[,<label>]`,
   `WITNESS_DEBUG_TRANSCRIPT_LOADING=1`, `WITNESS_DEBUG_TRANSCRIPT_PANE=detail`,
+  `WITNESS_DEBUG_TRANSCRIPT_PLAYING=1` (with synthetic data: drawn as if
+  playing, without a player),
   `WITNESS_DEBUG_TRANSCRIPT_MENU=ai` (the ✦ AI menu),
   `WITNESS_DEBUG_AI_SUMMARY=sample|<markdown>` (a summary to render, never
   written) and `WITNESS_DEBUG_AI_STATE=busy|failed|stale|off` (the Summary
   panel generating, failed, from an earlier transcript, or the not-set-up
   hint; any AI hook but `off` counts as configured).
+
+### Measuring repaints
+
+`WITNESS_DEBUG_PERF=<seconds>` launches the same kind of off-screen window
+(no `WITNESS_DEBUG_SNAPSHOT` needed) and logs, after a 3 s warm-up, frames
+and `ui()` passes per second, the mean frame time and the process's CPU to
+`witness.log` in the scratch data dir (last line `perf total:`), then exits.
+Add `--minimized` to measure a window hidden in the tray.
+`WITNESS_DEBUG_FAKE_RECORDING=live` sends the UI a recording's events (a
+level every 500 ms, `WITNESS_DEBUG_LIVE_LINES=<n>` caption lines) without
+capturing or storing anything; with `WITNESS_DEBUG_SYNTHETIC=1` and
+`WITNESS_DEBUG_START_VIEW=transcript:1` its live transcript is on screen.
+For release timings of these debug-only hooks, build with
+`cargo build --release -p witness --config
+'profile.release.package.witness.debug-assertions=true'`.
 
 Anything needing real input (hover, drag, typing) can't be snapshotted —
 check those by hand. Hover marks are a neutral pill at a row's left edge,

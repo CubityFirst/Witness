@@ -10,6 +10,7 @@
 //! sets the window size, below the normal minimum if asked, so narrow
 //! layouts can be checked. Combine with `WITNESS_DEBUG_START_VIEW` and a
 //! scratch `WITNESS_SETTINGS` (auto-record off): the core runs for real.
+//! `WITNESS_DEBUG_PERF` (`crate::perf`) shares all of this but the picture.
 
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -17,18 +18,22 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub out: PathBuf,
+    /// Where the picture goes; None = a `crate::perf` run.
+    pub out: Option<PathBuf>,
     /// Logical window size.
     pub size: [f32; 2],
     pub delay: Duration,
 }
 
-/// The snapshot request, if this is a debug build launched with one.
+/// The off-screen run, if this is a debug build launched as one.
 pub fn config() -> Option<Config> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    let out = PathBuf::from(std::env::var_os("WITNESS_DEBUG_SNAPSHOT")?);
+    let out = std::env::var_os("WITNESS_DEBUG_SNAPSHOT").map(PathBuf::from);
+    if out.is_none() && crate::perf::duration().is_none() {
+        return None;
+    }
     let size = std::env::var("WITNESS_DEBUG_SIZE")
         .ok()
         .and_then(|s| parse_size(&s))
@@ -49,18 +54,21 @@ fn parse_size(spec: &str) -> Option<[f32; 2]> {
 
 /// Drives one snapshot: wait, request the screenshot, save it, exit.
 pub struct Snapshot {
-    config: Config,
+    out: PathBuf,
+    delay: Duration,
     started: Instant,
     requested: bool,
 }
 
 impl Snapshot {
-    pub fn new(config: Config) -> Snapshot {
-        Snapshot {
-            config,
+    /// None for an off-screen run that takes no picture.
+    pub fn new(config: Config) -> Option<Snapshot> {
+        Some(Snapshot {
+            out: config.out?,
+            delay: config.delay,
             started: Instant::now(),
             requested: false,
-        }
+        })
     }
 
     /// Call from `ui()` every pass.
@@ -72,18 +80,18 @@ impl Snapshot {
             })
         });
         if let Some(image) = shot {
-            let code = match write_bmp(&self.config.out, &image) {
+            let code = match write_bmp(&self.out, &image) {
                 Ok(()) => {
                     log::info!(
                         "snapshot written: {} ({}x{})",
-                        self.config.out.display(),
+                        self.out.display(),
                         image.size[0],
                         image.size[1]
                     );
                     0
                 }
                 Err(error) => {
-                    log::error!("snapshot {}: {error}", self.config.out.display());
+                    log::error!("snapshot {}: {error}", self.out.display());
                     1
                 }
             };
@@ -91,11 +99,11 @@ impl Snapshot {
             std::process::exit(code);
         }
         let waited = self.started.elapsed();
-        if !self.requested && waited >= self.config.delay {
+        if !self.requested && waited >= self.delay {
             self.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
-        if waited > self.config.delay + Duration::from_secs(10) {
+        if waited > self.delay + Duration::from_secs(10) {
             log::error!("snapshot: no screenshot arrived; giving up");
             log::logger().flush();
             std::process::exit(2);

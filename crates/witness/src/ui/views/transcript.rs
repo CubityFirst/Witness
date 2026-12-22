@@ -46,7 +46,7 @@
 use super::ai_summary::{self, SummaryAction, SummaryInput};
 use super::player_bar::{self, PlayerBarState, Timeline, TimelineSpan, TimelineSpeaker};
 use super::review::{self as review_kit, ClipPlay};
-use crate::bridge::{OpDone, Task};
+use crate::bridge::{repaint_after, OpDone, Task};
 use crate::model::AiTaskState;
 use crate::platform::dialogs::{self, SaveFileRequest};
 use crate::ui::format::{
@@ -78,8 +78,10 @@ use witness_core::CoreResult;
 const NOTES_DEBOUNCE: Duration = Duration::from_millis(800);
 /// How long the Export button shows the check mark after a copy.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
-/// Repaint interval while audio plays (position, active row, follow).
-const PLAY_FRAME: Duration = Duration::from_millis(33);
+/// Repaint interval while audio plays (position, active row, follow). The
+/// thumb moves well under a point in this time, and each frame redraws the
+/// whole window; a playing clip asks for its own, shorter one.
+const PLAY_FRAME: Duration = Duration::from_millis(100);
 /// ←/→ while nothing has focus.
 const KEY_SKIP_MS: i64 = 5_000;
 /// Space under every list row.
@@ -2648,7 +2650,7 @@ impl TranscriptState {
             return;
         }
 
-        let snap = cx.player.snapshot();
+        let snap = self.player_snapshot(cx);
         let playback = self.playback(&snap);
         let playable = playback == Playback::Playable;
         // Before the player keys: Enter in the find field steps through
@@ -2679,7 +2681,7 @@ impl TranscriptState {
                 .resizable(false)
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    bar_out = player_bar::show(ui, cx, detail, timeline, bar_state, gutter);
+                    bar_out = player_bar::show(ui, cx, detail, timeline, bar_state, &snap, gutter);
                 });
             if bar_out.toggled {
                 self.play_origin = PlayOrigin::Bar;
@@ -2767,7 +2769,7 @@ impl TranscriptState {
 
         self.focus_last_pass = ctx.memory(|m| m.focused().is_some());
         if snap.playing && cx.window.is_shown() && !cx.window.is_minimized() {
-            ctx.request_repaint_after(PLAY_FRAME);
+            repaint_after(&ctx, PLAY_FRAME);
         }
         if let Some(until) = self.copied_until {
             let now = Instant::now();
@@ -2868,7 +2870,7 @@ impl TranscriptState {
         self.load_ack = cx.shell.notes_acks.get(&id).cloned();
         self.load = Some(if self.synthetic {
             cx.tasks
-                .spawn("meeting-detail", move |_| Ok(synthetic_detail(id, 3_000)))
+                .spawn("meeting-detail", move |_| Ok(synthetic_meeting(id)))
         } else {
             cx.tasks
                 .spawn("meeting-detail", move |core| core.meeting_detail(id))
@@ -3267,6 +3269,10 @@ impl TranscriptState {
     /// Resolve the archive path when `audio_path` appears (or on Try
     /// again), then hand it to the player.
     fn poll_audio(&mut self, cx: &mut UiCtx) {
+        if self.debug.playing.is_some() {
+            self.audio = Audio::Ready(PathBuf::new());
+            return;
+        }
         let want = self
             .detail
             .as_ref()
@@ -3303,6 +3309,22 @@ impl TranscriptState {
             if let Some(ms) = self.pending_seek_ms.take() {
                 cx.player.seek_ms(ms);
             }
+        }
+    }
+
+    /// The player's state, or (debug builds) a faked playback.
+    fn player_snapshot(&self, cx: &UiCtx) -> PlayerSnapshot {
+        let snap = cx.player.snapshot();
+        match self.debug.playing {
+            Some(since) => PlayerSnapshot {
+                load: PlayerLoad::Ready,
+                path: Some(PathBuf::new()),
+                playing: true,
+                position_ms: 60_000 + since.elapsed().as_millis() as u64,
+                duration_ms: 3_600_000,
+                ..snap
+            },
+            None => snap,
         }
     }
 
@@ -5133,6 +5155,9 @@ struct DebugHooks {
     /// `WITNESS_DEBUG_TRANSCRIPT_PANE=detail`: drawn as the split
     /// layout's detail pane (no Back button).
     pane: Option<PaneRole>,
+    /// `WITNESS_DEBUG_TRANSCRIPT_PLAYING=1` (with synthetic data): drawn as
+    /// if its audio played since then; no player or audio device is used.
+    playing: Option<Instant>,
     /// `WITNESS_DEBUG_AI_SUMMARY` / `WITNESS_DEBUG_AI_STATE`.
     ai: AiDebug,
 }
@@ -5223,6 +5248,7 @@ fn debug_hooks() -> DebugHooks {
         pane: var("PANE")
             .filter(|v| v == "detail")
             .map(|_| PaneRole::Detail),
+        playing: (on("PLAYING") && synthetic_enabled()).then(Instant::now),
         ai: AiDebug {
             summary: std::env::var("WITNESS_DEBUG_AI_SUMMARY")
                 .ok()
@@ -5250,6 +5276,20 @@ fn synthetic_enabled() -> bool {
 #[cfg(not(debug_assertions))]
 fn synthetic_enabled() -> bool {
     false
+}
+
+/// What `WITNESS_DEBUG_SYNTHETIC=1` shows: 3,000 segments, or, during a
+/// faked live recording, a meeting still being recorded (the live feed).
+fn synthetic_meeting(meeting_id: i64) -> MeetingDetail {
+    if !crate::perf::fake_live() {
+        return synthetic_detail(meeting_id, 3_000);
+    }
+    let mut detail = synthetic_detail(meeting_id, 0);
+    detail.meeting.title = "Synthetic recording".into();
+    detail.meeting.status = "recording".into();
+    detail.meeting.duration_ms = None;
+    detail.meeting.ended_at = None;
+    detail
 }
 
 /// A generated meeting with `count` segments of varied length in turns of

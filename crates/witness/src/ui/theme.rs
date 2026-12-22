@@ -373,7 +373,8 @@ pub fn install(ctx: &egui::Context) {
         egui::Theme::Light
     });
     ctx.all_styles_mut(style);
-    super::icons::set_animations(crate::platform::system::client_area_animations());
+    // Tests must not depend on the machine's setting (CI has animations off).
+    super::icons::set_animations(cfg!(test) || crate::platform::system::client_area_animations());
 }
 
 pub(crate) fn style(s: &mut egui::Style) {

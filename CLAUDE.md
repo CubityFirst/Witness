@@ -437,9 +437,12 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
   them** (eframe 0.36.2 + winit 0.30.13: Windows never emits `Occluded`, so
   a hidden window counts as visible). Hence: drain the channel in
   `logic()` (runs on every repaint in every state), and gate every
-  animation/periodic repaint (pulse, spinners, player 30 Hz) on
+  animation/periodic repaint (pulse, spinners, player 10 Hz) on
   `is_shown() && !is_minimized()` — a hidden window pays a full layout per
-  repaint. A deferred viewport can't be *created* while the root is
+  repaint. Animations stand still while another window has the focus.
+  Periodic repaints use `bridge::repaint_after` (egui takes 1/60 s off every
+  requested delay), and recording levels go through `bridge::LevelSlot`,
+  which wakes nothing while the window can't be seen. A deferred viewport can't be *created* while the root is
   minimized, so `MainWindow::ensure_ui_pass()` restores the root
   DWM-cloaked without activation for the pass that declares the captions
   overlay, then `finish_ui_pass()` re-minimizes and uncloaks (2 s cap).
