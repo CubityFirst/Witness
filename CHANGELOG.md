@@ -14,6 +14,11 @@ still evolve quickly.
   the same way as full releases; with the switch on, the update check also
   reads the release list from GitHub's API.
 
+### Fixed
+
+- Recording for hours while the computer plays no sound no longer risks
+  losing a few seconds of microphone audio when sound returns or at Stop.
+
 ## 0.3.3 — 2026-12-19
 
 ### Upgrade note

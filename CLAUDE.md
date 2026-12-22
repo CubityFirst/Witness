@@ -164,7 +164,11 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
   as-is (no unmix).
 - **QPC timestamps drive track alignment**: writer pre-pads late starters,
   fills gaps >250 ms (loopback sends nothing while the system is silent —
-  normal, not an error), and trims when a device clock runs fast.
+  normal, not an error), and trims when a device clock runs fast. A track
+  that delivers nothing is padded every 500 ms to 5 s (`PAD_MARGIN`) behind
+  the newest packet, never left for its next packet or Stop: hours of
+  silence in one write stalled the writer past the ~2.5 s capture queue and
+  lost microphone audio. A track that does deliver is never padded.
 - **Configured capture devices are strict**: if the named device is
   missing, capture retries and the writer pads silence — never fall back
   to default, which could silently record the wrong GoXLR channel.
