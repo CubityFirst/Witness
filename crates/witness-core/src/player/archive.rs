@@ -308,6 +308,15 @@ impl OpusArchiveReader {
         self.total_samples
     }
 
+    /// Samples per channel the indexed packets decode to at most. Unlike the
+    /// final granule this counts real packets, so it is safe to allocate for.
+    pub(crate) fn indexed_samples(&self) -> u64 {
+        self.pages
+            .last()
+            .map_or(0, |page| page.end_decoded)
+            .min(self.total_samples)
+    }
+
     /// Duration in milliseconds (what Chromium showed: last granule − pre-skip).
     pub fn duration_ms(&self) -> u64 {
         self.total_samples / 48
