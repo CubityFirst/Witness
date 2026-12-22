@@ -14,6 +14,13 @@ still evolve quickly.
   the same way as full releases; with the switch on, the update check also
   reads the release list from GitHub's API.
 
+### Changed
+
+- Transcripts are ready about three times sooner on a computer with an
+  NVIDIA GPU: telling speakers apart and matching voices now run on the
+  GPU, and the audio is archived while the transcript is made instead of
+  after it. Without a usable GPU both still run on the CPU.
+
 ### Fixed
 
 - Recording for hours while the computer plays no sound no longer risks

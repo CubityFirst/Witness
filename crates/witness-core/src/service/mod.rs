@@ -436,7 +436,7 @@ fn pipeline_adapter(
     sink: Arc<dyn EventSink>,
     notifier: Arc<dyn Notifier>,
     ai: ai::AiService,
-) -> impl Fn(PipelineEvent) + Send + 'static {
+) -> impl Fn(PipelineEvent) + Send + Sync + 'static {
     move |event| match event {
         PipelineEvent::Progress {
             meeting_id,
@@ -451,6 +451,7 @@ fn pipeline_adapter(
                 },
             ));
         }
+        PipelineEvent::Archived => sink.emit(CoreEvent::MeetingsChanged),
         PipelineEvent::Complete { meeting_id, rtf } => {
             sink.emit(CoreEvent::TranscriptionComplete(
                 events::TranscriptionDone {

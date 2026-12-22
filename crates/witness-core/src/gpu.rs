@@ -8,7 +8,7 @@
 //! install locations are prepended to the process PATH, and anything still
 //! unresolvable is logged as an actionable warning.
 //!
-//! Call [`preflight`] before creating a Parakeet engine (pipeline job, live
+//! Call [`preflight`] before creating any CUDA session (pipeline job, live
 //! captions) and at startup so the warning lands next to the work it affects.
 
 use std::path::{Path, PathBuf};
@@ -149,6 +149,33 @@ pub fn preflight() -> CudaStatus {
         );
     }
     status
+}
+
+/// Video memory this process can still allocate on the NVIDIA adapter, or
+/// None when Windows cannot say. The budget already accounts for what other
+/// programs use.
+pub fn free_video_memory() -> Option<u64> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+    const NVIDIA: u32 = 0x10DE;
+    // SAFETY: plain COM calls on interfaces owned by this function; the out
+    // parameter is a live, correctly typed struct.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = (0..)
+            .map_while(|index| factory.EnumAdapters1(index).ok())
+            .find(|adapter| adapter.GetDesc1().is_ok_and(|desc| desc.VendorId == NVIDIA))?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        adapter
+            .cast::<IDXGIAdapter3>()
+            .ok()?
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            .ok()?;
+        Some(info.Budget.saturating_sub(info.CurrentUsage))
+    }
 }
 
 /// Standard loader search order for a dependent DLL: application directory,

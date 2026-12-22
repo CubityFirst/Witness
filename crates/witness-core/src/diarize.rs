@@ -5,9 +5,9 @@
 //! selects NVIDIA's offline streaming profile (30.4 s windows).
 
 use anyhow::{Context, Result};
-use parakeet_rs::sortformer::{DiarizationConfig, Sortformer};
+use parakeet_rs::sortformer::{DiarizationConfig, Sortformer, SpeakerSegment};
 use parakeet_rs::ExecutionConfig;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Remote speakers the model can separate (labels S1..S8).
 pub const MAX_SPEAKERS: usize = parakeet_rs::sortformer::NUM_SPEAKERS;
@@ -22,29 +22,121 @@ pub struct DiarSegment {
 
 const FEED_CHUNK: usize = 16_000 * 10; // 10 s @ 16 kHz
 
-pub fn diarize(
-    models_dir: &Path,
+/// A loaded diarization model, good for one track.
+pub struct Diarizer {
+    session: Sortformer,
+    model_path: PathBuf,
+    cuda: bool,
+}
+
+impl Diarizer {
+    /// Loads the model on CUDA when `cuda` (`gpu::preflight` is ready), else
+    /// or on failure on the CPU. Takes seconds either way, nearly all of it
+    /// single-threaded session setup inside ONNX Runtime.
+    pub fn load(models_dir: &Path, cuda: bool) -> Result<Diarizer> {
+        let model_path = crate::models::sortformer_path(models_dir)
+            .context("Diarization model not downloaded; download it in Settings → Storage")?;
+        if cuda {
+            match open(&model_path, true) {
+                Ok(session) => {
+                    return Ok(Diarizer {
+                        session,
+                        model_path,
+                        cuda,
+                    })
+                }
+                Err(e) => log::warn!("diarization on CUDA unavailable, using the CPU: {e:#}"),
+            }
+        }
+        Ok(Diarizer {
+            session: open(&model_path, false)?,
+            model_path,
+            cuda: false,
+        })
+    }
+
+    pub fn run(
+        self,
+        samples_16k: &[f32],
+        mut progress: impl FnMut(f32),
+    ) -> Result<Vec<DiarSegment>> {
+        // A CPU rerun starts over; the reported progress must not.
+        let mut reported = 0.0;
+        let mut progress = |p: f32| {
+            if p > reported {
+                reported = p;
+                progress(p);
+            }
+        };
+        let Diarizer {
+            mut session,
+            model_path,
+            cuda,
+        } = self;
+        let raw = match feed(&mut session, samples_16k, &mut progress) {
+            Err(e) if cuda => {
+                // The streaming state is not reusable after a failed window,
+                // so the whole track runs again.
+                log::warn!("diarization failed on CUDA, starting over on the CPU: {e:#}");
+                drop(session);
+                feed(&mut open(&model_path, false)?, samples_16k, &mut progress)?
+            }
+            result => result?,
+        };
+
+        // SpeakerSegment start/end are in samples @ 16 kHz. Clamped anyway: the
+        // final frame's padding must not stretch a segment past the audio.
+        let real_ms = samples_16k.len() as u64 / 16;
+        let mut out: Vec<DiarSegment> = raw
+            .into_iter()
+            .map(|s| DiarSegment {
+                start_ms: s.start / 16,
+                end_ms: (s.end / 16).min(real_ms),
+                speaker: s.speaker_id,
+            })
+            .filter(|s| s.start_ms < s.end_ms)
+            .collect();
+        out.sort_by_key(|s| s.start_ms);
+        Ok(out)
+    }
+}
+
+fn open(model_path: &Path, cuda: bool) -> Result<Sortformer> {
+    let mut execution = ExecutionConfig::new().with_environment(crate::ort_env::environment()?);
+    if cuda {
+        // Registered here rather than through `ExecutionProvider::Cuda`,
+        // which falls back to the CPU without saying so.
+        execution = execution.with_custom_configure(|builder| {
+            Ok(builder
+                .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?)
+        });
+    }
+    let started = std::time::Instant::now();
+    let _permit = crate::ml_scheduler::batch_load();
+    // The default post-processing reproduces NeMo's own diarize() output
+    // for this model (plain 0.5 threshold, no padding or smoothing).
+    let session =
+        Sortformer::with_config(model_path, Some(execution), DiarizationConfig::default())
+            .with_context(|| format!("loading diarization model from {}", model_path.display()))?;
+    log::info!(
+        "diarization model loaded on {} in {:.1}s",
+        if cuda { "CUDA" } else { "the CPU" },
+        started.elapsed().as_secs_f32()
+    );
+    Ok(session)
+}
+
+fn feed(
+    session: &mut Sortformer,
     samples_16k: &[f32],
     mut progress: impl FnMut(f32),
-) -> Result<Vec<DiarSegment>> {
-    let model_path = crate::models::sortformer_path(models_dir)
-        .context("Diarization model not downloaded; download it in Settings → Storage")?;
-    // CPU: no execution provider, only the shared ONNX Runtime environment.
-    let execution = ExecutionConfig::new().with_environment(crate::ort_env::environment()?);
-    let mut sortformer = {
-        let _permit = crate::ml_scheduler::batch();
-        // The default post-processing reproduces NeMo's own diarize() output
-        // for this model (plain 0.5 threshold, no padding or smoothing).
-        Sortformer::with_config(&model_path, Some(execution), DiarizationConfig::default())
-            .with_context(|| format!("loading diarization model from {}", model_path.display()))?
-    };
-
+) -> Result<Vec<SpeakerSegment>> {
     let mut raw = Vec::new();
     let total = samples_16k.len().max(1);
     for (i, chunk) in samples_16k.chunks(FEED_CHUNK).enumerate() {
         let fed = {
             let _permit = crate::ml_scheduler::batch();
-            sortformer.feed(chunk).context("Sortformer feed")?
+            session.feed(chunk).context("Sortformer feed")?
         };
         raw.extend(fed);
         progress(((i + 1) * FEED_CHUNK).min(total) as f32 / total as f32);
@@ -53,26 +145,9 @@ pub fn diarize(
     // 80 ms frames, as NeMo does. (parakeet-rs 0.3.8's flush handed ONNX
     // Runtime a column-major mel array whenever that tail was already a
     // whole number of frames; fixed in 0.4.0, see `diarize_tail_frame_multiple`.)
-    let fed = {
-        let _permit = crate::ml_scheduler::batch();
-        sortformer.flush().context("Sortformer flush")?
-    };
-    raw.extend(fed);
-
-    // SpeakerSegment start/end are in samples @ 16 kHz. Clamped anyway: the
-    // final frame's padding must not stretch a segment past the audio.
-    let real_ms = samples_16k.len() as u64 / 16;
-    let mut out: Vec<DiarSegment> = raw
-        .into_iter()
-        .map(|s| DiarSegment {
-            start_ms: s.start / 16,
-            end_ms: (s.end / 16).min(real_ms),
-            speaker: s.speaker_id,
-        })
-        .filter(|s| s.start_ms < s.end_ms)
-        .collect();
-    out.sort_by_key(|s| s.start_ms);
-    Ok(out)
+    let _permit = crate::ml_scheduler::batch();
+    raw.extend(session.flush().context("Sortformer flush")?);
+    Ok(raw)
 }
 
 /// Best speaker for an ASR segment = the diarization speaker with the
@@ -137,7 +212,11 @@ mod tests {
     fn diarize_tail_frame_multiple() {
         let models_dir = crate::test_support::models_dir();
         let tone: Vec<f32> = (0..35_680).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
-        diarize(&models_dir, &tone, |_| {}).unwrap();
+        // Both providers: the CPU is the fallback for the GPU.
+        for cuda in [crate::gpu::preflight().ready(), false] {
+            let diarizer = Diarizer::load(&models_dir, cuda).unwrap();
+            diarizer.run(&tone, |_| {}).unwrap();
+        }
     }
 
     /// Two voices alternating over six turns must come out as two
@@ -181,7 +260,10 @@ mod tests {
         }
 
         let started = std::time::Instant::now();
-        let diar = diarize(&models_dir, &audio, |_| {}).unwrap();
+        let diar = Diarizer::load(&models_dir, crate::gpu::preflight().ready())
+            .unwrap()
+            .run(&audio, |_| {})
+            .unwrap();
         println!(
             "diarized {:.1}s in {:.2}s: {} segments",
             audio.len() as f64 / 16_000.0,

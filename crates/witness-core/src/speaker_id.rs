@@ -14,7 +14,7 @@
 use anyhow::{Context, Result};
 use ndarray::Array3;
 use realfft::RealFftPlanner;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const SAMPLE_RATE: usize = 16_000;
 const FRAME_LEN: usize = 400; // 25 ms
@@ -196,22 +196,45 @@ pub fn merge_embeddings(old: &[f32], old_secs: f64, new: &[f32], new_secs: f64) 
 pub struct Embedder {
     session: ort::session::Session,
     input_name: String,
+    model_path: PathBuf,
+    cuda: bool,
+}
+
+fn open(model_path: &Path, cuda: bool) -> Result<ort::session::Session> {
+    let env = crate::ort_env::environment()?;
+    let mut builder = ort::session::Session::builder(&env).context("ort session builder")?;
+    if cuda {
+        builder = builder
+            .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
+            .map_err(|e| anyhow::anyhow!("registering CUDA: {e}"))?;
+    }
+    builder
+        .commit_from_file(model_path)
+        .with_context(|| format!("loading speaker model {}", model_path.display()))
 }
 
 impl Embedder {
-    /// Loads the embedding model (CPU — it's tiny and runs in milliseconds).
-    pub fn new(models_dir: &Path) -> Result<Embedder> {
-        let path = crate::models::speaker_id_path(models_dir)
+    /// Loads the embedding model on CUDA when `cuda` (`gpu::preflight` is
+    /// ready), else or on failure on the CPU (over a second per 60 s print).
+    /// Both give the same print, so stored ones stay comparable.
+    pub fn new(models_dir: &Path, cuda: bool) -> Result<Embedder> {
+        let model_path = crate::models::speaker_id_path(models_dir)
             .context("speaker-ID model not downloaded; download it in Settings → Storage")?;
-        let env = crate::ort_env::environment()?;
-        let session = ort::session::Session::builder(&env)
-            .context("ort session builder")?
-            .commit_from_file(&path)
-            .with_context(|| format!("loading speaker model {}", path.display()))?;
+        let on_gpu = cuda.then(|| open(&model_path, true));
+        let (session, cuda) = match on_gpu {
+            Some(Ok(session)) => (session, true),
+            Some(Err(e)) => {
+                log::warn!("voice prints on CUDA unavailable, using the CPU: {e:#}");
+                (open(&model_path, false)?, false)
+            }
+            None => (open(&model_path, false)?, false),
+        };
         let input_name = session.inputs()[0].name().to_string();
         Ok(Embedder {
             session,
             input_name,
+            model_path,
+            cuda,
         })
     }
 
@@ -224,8 +247,20 @@ impl Embedder {
 
         let t = feats.len();
         let flat: Vec<f32> = feats.into_iter().flatten().collect();
-        let array = Array3::from_shape_vec((1, t, NUM_MELS), flat).context("feature shape")?;
-        let value = ort::value::Value::from_array(array).context("input tensor")?;
+        let features = Array3::from_shape_vec((1, t, NUM_MELS), flat).context("feature shape")?;
+        match self.infer(features.clone()) {
+            Err(e) if self.cuda => {
+                log::warn!("voice print failed on CUDA, using the CPU: {e:#}");
+                self.session = open(&self.model_path, false)?;
+                self.cuda = false;
+                self.infer(features)
+            }
+            result => result,
+        }
+    }
+
+    fn infer(&mut self, features: Array3<f32>) -> Result<Vec<f32>> {
+        let value = ort::value::Value::from_array(features).context("input tensor")?;
         let outputs = self
             .session
             .run(ort::inputs![self.input_name.as_str() => value])
@@ -356,7 +391,7 @@ mod tests {
                 .map(|s| s.unwrap() as f32 / 32768.0)
                 .collect()
         };
-        let mut embedder = Embedder::new(&models_dir).unwrap();
+        let mut embedder = Embedder::new(&models_dir, crate::gpu::preflight().ready()).unwrap();
         let a1 = embedder.embed(&load("a1")).unwrap();
         let a2 = embedder.embed(&load("a2")).unwrap();
         let b1 = embedder.embed(&load("b1")).unwrap();

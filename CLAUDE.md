@@ -58,7 +58,8 @@ pipeline.rs (single FIFO worker; engines loaded per job, dropped after)
   WAV/Opus → 16 kHz → vad.rs chunks (≤240 s) → asr_{parakeet,whisper}.rs
   → diarize.rs (Nemotron 3 Diarization, loopback) → speaker_id.rs (voice prints,
   auto-label vs enrolled people) → db.rs transaction (FTS via triggers)
-  → encoder.rs (stereo Ogg Opus comfort mix) → WAV cleanup → events
+  → events; encoder.rs (stereo Ogg Opus comfort mix) runs beside all of it;
+  WAV cleanup once transcript and archive are both stored
 ```
 
 Core seams (`service/mod.rs`): `AppCore` has one method per former Tauri
@@ -169,6 +170,14 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
   the newest packet, never left for its next packet or Stop: hours of
   silence in one write stalled the writer past the ~2.5 s capture queue and
   lost microphone audio. A track that does deliver is never padded.
+- **Pipeline stages overlap** (`pipeline.rs`): the archive is encoded beside
+  the transcription, Parakeet loads while the WAVs are read, and the diarizer
+  and voice-print models load during ASR (`ml_scheduler::batch_load`) if
+  video memory allows, with room for the next call's live captions; else
+  after Parakeet is dropped. Either side failing keeps the other's result and
+  the WAVs. Chunks are transcribed shortest first (CUDA re-plans its
+  convolutions whenever the input length changes) and put back in time order.
+  Each job logs its time per stage.
 - **Configured capture devices are strict**: if the named device is
   missing, capture retries and the writer pads silence — never fall back
   to default, which could silently record the wrong GoXLR channel.
@@ -396,8 +405,9 @@ thread and an in-house WSOLA time-stretch (speed) — no extra crates.
 - **Diarization = NVIDIA Nemotron 3 Diarization** (streaming Sortformer v3,
   OpenMDW-1.1) via parakeet-rs, ONNX from `altunenes/parakeet-rs`
   (`nemotron-3-diarization/`). Output units = samples @ 16 kHz (÷16 → ms);
-  ≤8 speakers; runs on CPU (default execution provider + the shared
-  environment), offline profile from the ONNX metadata. The tail is drained
+  ≤8 speakers; runs on CUDA when `gpu::preflight` is ready (tens of times
+  faster), else on the CPU; any CUDA error starts the track over on the CPU
+  (voice prints likewise). Offline profile from the ONNX metadata. The tail is drained
   with `Sortformer::flush()` (0.3.8's flush handed ORT a column-major mel
   array whenever the tail was a whole number of 80 ms frames; fixed in
   0.4.0 — `diarize_tail_frame_multiple` is the regression test); segments

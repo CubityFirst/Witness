@@ -103,7 +103,10 @@ mod tests {
         println!("segments from silence: {segments:?}");
 
         // Sortformer too: feed 2 s, expect no crash.
-        let diar = crate::diarize::diarize(&models_dir, &silence, |_| {}).unwrap();
+        let diar = crate::diarize::Diarizer::load(&models_dir, true)
+            .unwrap()
+            .run(&silence, |_| {})
+            .unwrap();
         println!("diarization of silence: {diar:?}");
     }
 
