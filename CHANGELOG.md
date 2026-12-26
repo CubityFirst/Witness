@@ -6,6 +6,8 @@ still evolve quickly.
 
 ## Unreleased
 
+## 0.3.4 — 2026-12-26
+
 ### Added
 
 - Settings → About → Updates → "Include prereleases" also offers test
